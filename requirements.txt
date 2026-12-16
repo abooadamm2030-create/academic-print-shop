@@ -1,0 +1,18 @@
+# Strictly pinned for Python 3.8.10 on Windows 7 SP1, Windows 10, and Windows 11 (32-bit & 64-bit)
+# GUI (Arabic RTL)
+PyQt5==5.15.9
+PyQt5-Qt5==5.15.2
+PyQt5-sip==12.11.1
+
+# PDF exact page counting (PyMuPDF cp38 win32 / win_amd64 compatible)
+PyMuPDF==1.22.5
+
+# Windows Printing (win32print) & Microsoft Word COM automation (win32com.client)
+pywin32==306
+
+# Image-to-PDF conversion (Windows 7 SP1 compatible wheels)
+Pillow==9.5.0
+img2pdf==0.5.1
+
+# Packaging (--onedir executable compatible with Windows 7 SP1; PyInstaller 6+ dropped Win7)
+pyinstaller==5.13.2

@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# PyInstaller build outputs
+build/
+dist/
+*.spec
+
+# Per-branch runtime data (auto-generated on each PC)
+config.json
+config.json.bak
+config.json.tmp
+batches.json
+batches.json.bak
+batches.json.tmp
+
+# Temporary converted/optimized PDFs
+temp/*
+!temp/.gitkeep
+
+# External binary (place portable 32-bit SumatraPDF.exe locally)
+bin/*.exe
+!bin/.gitkeep
