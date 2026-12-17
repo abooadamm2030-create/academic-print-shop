@@ -24,6 +24,7 @@ from core.models import (
     SCALING_FIT,
     SCALING_NOSCALE,
     SCALING_SHRINK,
+    normalize_paper_size,
 )
 
 # Guarded pywin32 import so tests and static verification work on non-Windows hosts
@@ -178,6 +179,8 @@ def build_sumatra_settings(
     scaling: str = SCALING_FIT,
     page_range: str = "",
     collate: bool = True,
+    paper_size: str = "",
+    auto_bin: bool = False,
 ) -> str:
     """Build SumatraPDF -print-settings comma-separated string.
 
@@ -185,8 +188,11 @@ def build_sumatra_settings(
     every study guide prints complete from page 1 to the last page before the
     next copy begins.
 
-    Example output (50 copies):
-        "fit,duplexlong,monochrome,collate,50x"
+    Supports SumatraPDF 3.7+ ``paper=<size>`` (e.g. ``paper=A4``, ``paper=B5``,
+    ``paper=auto``) and optional ``bin=auto`` for automatic tray selection.
+
+    Example output (50 copies, B5, auto tray):
+        "fit,duplexlong,monochrome,collate,50x,paper=B5,bin=auto"
     """
     tokens: List[str] = []
 
@@ -215,6 +221,13 @@ def build_sumatra_settings(
     if cleaned_range:
         tokens.append(cleaned_range)
 
+    norm_paper = normalize_paper_size(paper_size)
+    if norm_paper:
+        tokens.append("paper={0}".format(norm_paper))
+
+    if auto_bin:
+        tokens.append("bin=auto")
+
     return ",".join(tokens)
 
 
@@ -228,6 +241,8 @@ def build_sumatra_command(
     scaling: str = SCALING_FIT,
     page_range: str = "",
     collate: bool = True,
+    paper_size: str = "",
+    auto_bin: bool = False,
 ) -> List[str]:
     """Build exact argument list for silent SumatraPDF printing.
 
@@ -241,6 +256,8 @@ def build_sumatra_command(
         scaling=scaling,
         page_range=page_range,
         collate=collate,
+        paper_size=paper_size,
+        auto_bin=auto_bin,
     )
     return [
         os.path.normpath(sumatra_path),
@@ -454,6 +471,8 @@ class PrinterManager:
         page_range: str = "",
         verify_health: bool = True,
         collate: bool = True,
+        paper_size: str = "",
+        auto_bin: bool = False,
     ) -> PrintResult:
         """Execute silent printing of a PDF file via SumatraPDF.exe.
 
@@ -497,6 +516,8 @@ class PrinterManager:
             scaling=scaling,
             page_range=page_range,
             collate=collate,
+            paper_size=paper_size,
+            auto_bin=auto_bin,
         )
         cmd_display = format_command_for_log(cmd)
 

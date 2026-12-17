@@ -19,9 +19,11 @@ from core.models import (
     COLOR_LABELS,
     DUPLEX_LABELS,
     DUPLEX_LONG,
+    PAPER_DEFAULT,
     PrintJob,
     SCALING_FIT,
     SCALING_LABELS,
+    normalize_paper_size,
 )
 
 
@@ -36,6 +38,8 @@ class BatchFileItem:
     scaling: str = SCALING_FIT
     preset_id: str = ""
     split_color_cover: bool = False
+    page_range: str = ""
+    paper_size: str = PAPER_DEFAULT
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -46,6 +50,8 @@ class BatchFileItem:
             "scaling": self.scaling,
             "preset_id": self.preset_id,
             "split_color_cover": bool(self.split_color_cover),
+            "page_range": str(self.page_range or "").strip(),
+            "paper_size": normalize_paper_size(self.paper_size),
         }
 
     @classmethod
@@ -71,6 +77,8 @@ class BatchFileItem:
             scaling=scaling,
             preset_id=str(data.get("preset_id") or ""),
             split_color_cover=bool(data.get("split_color_cover", False)),
+            page_range=str(data.get("page_range") or "").strip(),
+            paper_size=normalize_paper_size(data.get("paper_size", PAPER_DEFAULT)),
         )
 
     @classmethod
@@ -83,6 +91,8 @@ class BatchFileItem:
             scaling=job.scaling,
             preset_id=job.preset_id,
             split_color_cover=bool(job.split_color_cover),
+            page_range=str(job.page_range or "").strip(),
+            paper_size=normalize_paper_size(job.paper_size),
         )
 
 

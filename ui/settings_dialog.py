@@ -42,6 +42,9 @@ from core.models import (
     DUPLEX_LONG,
     DUPLEX_SHORT,
     DUPLEX_SIMPLEX,
+    PAPER_DEFAULT,
+    PAPER_SIZE_LABELS,
+    PAPER_SIZE_ORDER,
     PresetConfig,
     PrinterInfo,
     SCALING_FIT,
@@ -139,6 +142,14 @@ class SettingsDialog(QDialog):
             "دقة تقليص الصور عند تفعيل خيار تبسيط الملفات التقيلة (150 إلى 200 DPI)"
         )
         form.addRow("دقة تبسيط الملفات التقيلة:", self.optimize_dpi_spin)
+
+        self.auto_tray_bin_checkbox = QCheckBox(
+            "اختيار درج الورق تلقائياً حسب المقاس (bin=auto في SumatraPDF)"
+        )
+        self.auto_tray_bin_checkbox.setToolTip(
+            "يرسل bin=auto مع أوامر SumatraPDF لتختار الطابعة الدرج المطابق لمقاس الورق تلقائياً"
+        )
+        form.addRow("", self.auto_tray_bin_checkbox)
 
         self.auto_clean_checkbox = QCheckBox("حذف الملفات المؤقتة من مجلد temp/ تلقائياً بعد الطباعة")
         form.addRow("", self.auto_clean_checkbox)
@@ -241,7 +252,7 @@ class SettingsDialog(QDialog):
         toolbar.addWidget(reset_btn)
         layout.addLayout(toolbar)
 
-        self.presets_table = QTableWidget(0, 7)
+        self.presets_table = QTableWidget(0, 8)
         self.presets_table.setLayoutDirection(Qt.RightToLeft)
         self.presets_table.setHorizontalHeaderLabels(
             [
@@ -251,12 +262,13 @@ class SettingsDialog(QDialog):
                 "النسخ",
                 "توجيه الطابعات",
                 "المقياس",
+                "مقاس الورق",
                 "اختصار",
             ]
         )
         header = self.presets_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col in range(1, 7):
+        for col in range(1, 8):
             header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
         self.presets_table.verticalHeader().setDefaultSectionSize(38)
         layout.addWidget(self.presets_table, 1)
@@ -268,6 +280,7 @@ class SettingsDialog(QDialog):
         self.max_workers_spin.setValue(int(self._config.max_workers))
         self.timeout_spin.setValue(int(self._config.print_timeout_seconds))
         self.optimize_dpi_spin.setValue(int(self._config.optimize_dpi))
+        self.auto_tray_bin_checkbox.setChecked(bool(self._config.auto_tray_bin))
         self.auto_clean_checkbox.setChecked(bool(self._config.auto_clean_temp))
         self.sumatra_path_edit.setText(self._config.sumatra_path)
         self.soffice_path_edit.setText(self._config.soffice_path)
@@ -375,9 +388,17 @@ class SettingsDialog(QDialog):
             scaling_combo.setCurrentIndex(idx)
         self.presets_table.setCellWidget(row, 5, scaling_combo)
 
+        paper_combo = QComboBox()
+        for key in PAPER_SIZE_ORDER:
+            paper_combo.addItem(PAPER_SIZE_LABELS[key], key)
+        idx = paper_combo.findData(preset.paper_size)
+        if idx >= 0:
+            paper_combo.setCurrentIndex(idx)
+        self.presets_table.setCellWidget(row, 6, paper_combo)
+
         shortcut_item = QTableWidgetItem(preset.shortcut)
         shortcut_item.setTextAlignment(Qt.AlignCenter)
-        self.presets_table.setItem(row, 6, shortcut_item)
+        self.presets_table.setItem(row, 7, shortcut_item)
 
     def _add_preset_row(self) -> None:
         new_preset = PresetConfig(
@@ -525,7 +546,8 @@ class SettingsDialog(QDialog):
             copies_spin = self.presets_table.cellWidget(row, 3)
             group_combo = self.presets_table.cellWidget(row, 4)
             scaling_combo = self.presets_table.cellWidget(row, 5)
-            shortcut_item = self.presets_table.item(row, 6)
+            paper_combo = self.presets_table.cellWidget(row, 6)
+            shortcut_item = self.presets_table.item(row, 7)
 
             presets.append(
                 PresetConfig(
@@ -537,6 +559,11 @@ class SettingsDialog(QDialog):
                     target_group=str(group_combo.currentData()) if isinstance(group_combo, QComboBox) else TARGET_GROUP_BW,
                     scaling=str(scaling_combo.currentData()) if isinstance(scaling_combo, QComboBox) else SCALING_FIT,
                     shortcut=(shortcut_item.text().strip() if shortcut_item else ""),
+                    paper_size=(
+                        str(paper_combo.currentData() or PAPER_DEFAULT)
+                        if isinstance(paper_combo, QComboBox)
+                        else PAPER_DEFAULT
+                    ),
                 )
             )
         return presets
@@ -551,6 +578,7 @@ class SettingsDialog(QDialog):
         self._config.max_workers = int(self.max_workers_spin.value())
         self._config.print_timeout_seconds = int(self.timeout_spin.value())
         self._config.optimize_dpi = int(self.optimize_dpi_spin.value())
+        self._config.auto_tray_bin = bool(self.auto_tray_bin_checkbox.isChecked())
         self._config.auto_clean_temp = bool(self.auto_clean_checkbox.isChecked())
         self._config.sumatra_path = (
             self.sumatra_path_edit.text().strip() or os.path.join("bin", "SumatraPDF.exe")

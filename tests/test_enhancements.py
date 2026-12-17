@@ -251,3 +251,390 @@ def test_optimize_pdf_for_fast_print_calls_deflate_garbage4(tmp_path, monkeypatc
     assert len(save_calls) == 1
     assert save_calls[0]["deflate"] is True
     assert save_calls[0]["garbage"] == 4
+
+
+def test_page_range_validation_and_arabic_normalization() -> None:
+    from core.models import count_pages_in_range, validate_page_range
+
+    assert validate_page_range("") == (True, "", "")
+    assert validate_page_range("   ") == (True, "", "")
+    assert validate_page_range("5") == (True, "5", "")
+    assert validate_page_range("1-36") == (True, "1-36", "")
+    assert validate_page_range("1 - 5 , 10 - 12") == (True, "1-5,10-12", "")
+    # Arabic-Indic digits + Arabic comma normalization
+    assert validate_page_range("١-٥، ١٠-١٢") == (True, "1-5,10-12", "")
+
+    # Effective page counting
+    assert count_pages_in_range("1-36", 100) == 36
+    assert count_pages_in_range("1-5,10-12", 100) == 8
+    assert count_pages_in_range("5", 100) == 1
+    assert count_pages_in_range("", 100) == 100
+
+    # Invalid ranges return Arabic errors
+    for bad in ("abc", "1-5;rm", "0-5", "10-5", "1,,3", "1-", "-5", "1-2-3"):
+        ok, _norm, err = validate_page_range(bad)
+        assert ok is False
+        assert len(err) > 0
+
+    # Out-of-bounds against max_pages
+    ok, _norm, err = validate_page_range("50-60", max_pages=30)
+    assert ok is False
+    assert "30" in err
+
+
+def test_page_range_with_balancer_and_split_color_cover() -> None:
+    from core.models import TASK_ROLE_FULL
+    from core.printer_manager import build_sumatra_settings
+
+    # 1. Normal job with page_range="1-36" on 200-page PDF balances by 36 pages
+    normal_job = PrintJob(
+        file_path="/tmp/book.pdf",
+        file_name="book.pdf",
+        file_type="PDF",
+        page_count=200,
+        page_count_exact=True,
+        copies=10,
+        duplex=DUPLEX_LONG,
+        color=COLOR_BW,
+        assigned_printer=AUTO_PRINTER,
+        page_range="1-36",
+    )
+    plan_normal = build_dispatch_plan(
+        jobs=[normal_job],
+        selected_printers=["BW-1", "BW-2"],
+        healthy_printers=["BW-1", "BW-2"],
+        enable_copy_splitting=True,
+    )
+    assert not plan_normal.skipped_jobs
+    assert len(plan_normal.tasks) == 2
+    for t in plan_normal.tasks:
+        assert t.task_role == TASK_ROLE_FULL
+        assert t.page_range == "1-36"
+        assert t.page_count == 36
+        assert t.copies == 5
+        settings = build_sumatra_settings(
+            copies=t.copies, duplex=t.duplex, color=t.color, page_range=t.page_range
+        )
+        assert settings == "fit,duplexlong,monochrome,collate,5x,1-36"
+
+    # 2. Split color cover with page_range="1-36": cover ignores page_range (""),
+    #    body prints shifted "1-35" (original pages 2-36)!
+    split_job = PrintJob(
+        file_path="/tmp/notes.pdf",
+        file_name="notes.pdf",
+        file_type="PDF",
+        page_count=100,
+        page_count_exact=True,
+        copies=20,
+        assigned_printer=AUTO_PRINTER,
+        split_color_cover=True,
+        page_range="1-36",
+        cover_pdf_path="/tmp/temp/cover.pdf",
+        body_pdf_path="/tmp/temp/body.pdf",
+    )
+    plan_split = build_dispatch_plan(
+        jobs=[split_job],
+        selected_printers=["BW-1"],
+        healthy_printers=["Color-1", "BW-1"],
+        color_printers=["Color-1"],
+        bw_printers=["BW-1"],
+    )
+    assert not plan_split.skipped_jobs
+    cover_t = [t for t in plan_split.tasks if t.task_role == TASK_ROLE_COVER][0]
+    body_t = [t for t in plan_split.tasks if t.task_role == TASK_ROLE_BODY][0]
+    assert cover_t.page_range == ""
+    assert cover_t.page_count == 1
+    assert cover_t.copies == 20
+    assert body_t.page_range == "1-35"
+    assert body_t.page_count == 35
+    assert body_t.copies == 20
+
+    # 3. Split color cover with page_range="10-36" (excludes page 1):
+    #    does NOT waste color cover; prints directly on B&W with "10-36"
+    no_cover_job = PrintJob(
+        file_path="/tmp/notes2.pdf",
+        file_name="notes2.pdf",
+        file_type="PDF",
+        page_count=100,
+        page_count_exact=True,
+        copies=4,
+        assigned_printer=AUTO_PRINTER,
+        split_color_cover=True,
+        page_range="10-36",
+    )
+    plan_no_cover = build_dispatch_plan(
+        jobs=[no_cover_job],
+        selected_printers=["BW-1"],
+        healthy_printers=["Color-1", "BW-1"],
+        color_printers=["Color-1"],
+        bw_printers=["BW-1"],
+    )
+    assert len(plan_no_cover.tasks) == 1
+    assert plan_no_cover.tasks[0].task_role == TASK_ROLE_FULL
+    assert plan_no_cover.tasks[0].printer_name == "BW-1"
+    assert plan_no_cover.tasks[0].page_range == "10-36"
+    assert plan_no_cover.tasks[0].page_count == 27
+
+    # 4. Invalid page_range is skipped with an Arabic error
+    bad_job = PrintJob(
+        file_path="/tmp/bad.pdf",
+        file_name="bad.pdf",
+        file_type="PDF",
+        page_count=20,
+        page_count_exact=True,
+        page_range="invalid!!",
+    )
+    plan_bad = build_dispatch_plan(
+        jobs=[bad_job],
+        selected_printers=["BW-1"],
+        healthy_printers=["BW-1"],
+    )
+    assert not plan_bad.tasks
+    assert bad_job.job_id in plan_bad.skipped_jobs
+
+
+def test_batches_json_persists_page_range(tmp_path) -> None:
+    batches_json = os.path.join(str(tmp_path), "batches.json")
+    mgr = BatchManager(batches_path=batches_json)
+
+    pdf_file = tmp_path / "chap1.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4")
+
+    job = PrintJob(
+        file_path=str(pdf_file),
+        file_name="chap1.pdf",
+        file_type="PDF",
+        page_count=80,
+        copies=25,
+        duplex=DUPLEX_LONG,
+        color=COLOR_BW,
+        split_color_cover=True,
+        page_range="1-36",
+    )
+    batch = SavedBatch(
+        name="باقة نطاق صفحات",
+        items=[BatchFileItem.from_print_job(job)],
+    )
+    mgr.save_batch(batch)
+
+    reloaded = mgr.load_all()
+    assert len(reloaded) == 1
+    assert reloaded[0].items[0].page_range == "1-36"
+    assert reloaded[0].items[0].split_color_cover is True
+    assert reloaded[0].items[0].copies == 25
+
+
+def test_reset_job_if_done_and_requeue_jobs() -> None:
+    from core.models import (
+        STATUS_CANCELLED,
+        STATUS_DONE,
+        STATUS_ERROR,
+        STATUS_WAITING,
+        requeue_jobs,
+        reset_job_if_done,
+    )
+
+    done_job = PrintJob(
+        file_path="/tmp/a.pdf",
+        file_name="a.pdf",
+        file_type="PDF",
+        status=STATUS_DONE,
+        error_message="old note",
+    )
+    waiting_job = PrintJob(
+        file_path="/tmp/b.pdf",
+        file_name="b.pdf",
+        file_type="PDF",
+        status=STATUS_WAITING,
+    )
+    error_job = PrintJob(
+        file_path="/tmp/c.pdf",
+        file_name="c.pdf",
+        file_type="PDF",
+        status=STATUS_ERROR,
+        error_message="paper out",
+    )
+    cancelled_job = PrintJob(
+        file_path="/tmp/d.pdf",
+        file_name="d.pdf",
+        file_type="PDF",
+        status=STATUS_CANCELLED,
+    )
+
+    # 1. Auto-reset on edit: only STATUS_DONE resets
+    assert reset_job_if_done(waiting_job) is False
+    assert reset_job_if_done(error_job) is False
+    assert reset_job_if_done(done_job) is True
+    assert done_job.status == STATUS_WAITING
+    assert done_job.error_message == ""
+
+    # 2. Selective requeue: resets ONLY selected jobs
+    done_job.status = STATUS_DONE
+    all_jobs = [done_job, waiting_job, error_job, cancelled_job]
+    reset_selected = requeue_jobs(all_jobs, selected_job_ids=[done_job.job_id])
+    assert [j.job_id for j in reset_selected] == [done_job.job_id]
+    assert done_job.status == STATUS_WAITING
+    assert error_job.status == STATUS_ERROR
+    assert cancelled_job.status == STATUS_CANCELLED
+
+    # 3. Unselected requeue: resets all DONE / CANCELLED / ERROR jobs
+    done_job.status = STATUS_DONE
+    reset_all = requeue_jobs(all_jobs, selected_job_ids=None)
+    assert sorted(j.job_id for j in reset_all) == sorted(
+        [done_job.job_id, error_job.job_id, cancelled_job.job_id]
+    )
+    for j in all_jobs:
+        assert j.status == STATUS_WAITING
+        assert j.error_message == ""
+
+
+def test_printer_manager_allows_parallel_sumatra_execution(tmp_path, monkeypatch) -> None:
+    """Confirm no global mutex blocks concurrent SumatraPDF printing across printers."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import core.printer_manager as pm_mod
+    from core.printer_manager import PrinterManager
+
+    fake_sumatra = tmp_path / "SumatraPDF.exe"
+    fake_sumatra.write_bytes(b"MZ")
+    pdf_file = tmp_path / "parallel.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4")
+
+    mgr = PrinterManager(sumatra_path=str(fake_sumatra))
+    monkeypatch.setattr(mgr, "is_win32_available", lambda: False)
+
+    barrier = threading.Barrier(2, timeout=3.0)
+
+    class _Done:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def _concurrent_run(cmd, **kwargs):
+        # Both threads MUST reach the barrier concurrently; a global mutex would deadlock/timeout
+        barrier.wait()
+        return _Done()
+
+    monkeypatch.setattr(pm_mod.subprocess, "run", _concurrent_run)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(mgr.print_pdf, str(pdf_file), "Printer-1", 5, page_range="1-10")
+        f2 = pool.submit(mgr.print_pdf, str(pdf_file), "Printer-2", 5, page_range="1-10")
+        r1 = f1.result(timeout=5)
+        r2 = f2.result(timeout=5)
+
+    assert r1.success is True
+    assert r2.success is True
+
+
+def test_paper_size_sumatra_settings_and_auto_bin() -> None:
+    from core.models import (
+        PAPER_A3,
+        PAPER_A4,
+        PAPER_A5,
+        PAPER_AUTO,
+        PAPER_B5,
+        PAPER_DEFAULT,
+        normalize_paper_size,
+    )
+    from core.printer_manager import build_sumatra_settings
+
+    # Normalization supports "", A4/B5/A5/A3, auto, and paper=auto
+    assert normalize_paper_size("") == PAPER_DEFAULT
+    assert normalize_paper_size("a4") == PAPER_A4
+    assert normalize_paper_size("B5") == PAPER_B5
+    assert normalize_paper_size("a5") == PAPER_A5
+    assert normalize_paper_size("A3") == PAPER_A3
+    assert normalize_paper_size("auto") == PAPER_AUTO
+    assert normalize_paper_size("paper=auto") == PAPER_AUTO
+    assert normalize_paper_size("paper=B5") == PAPER_B5
+
+    # Driver default (empty paper_size) omits paper=
+    assert build_sumatra_settings(copies=10, paper_size="") == (
+        "fit,duplexlong,monochrome,collate,10x"
+    )
+    # Explicit paper size + collate enforced for copies > 1
+    assert build_sumatra_settings(copies=20, paper_size="B5") == (
+        "fit,duplexlong,monochrome,collate,20x,paper=B5"
+    )
+    # paper=auto + bin=auto + page_range + collate
+    assert build_sumatra_settings(
+        copies=5,
+        duplex=DUPLEX_SIMPLEX,
+        color=COLOR_COLOR,
+        page_range="1-12",
+        paper_size="paper=auto",
+        auto_bin=True,
+    ) == "fit,simplex,color,collate,5x,1-12,paper=auto,bin=auto"
+    # Single copy with paper=A4 and bin=auto
+    assert build_sumatra_settings(copies=1, paper_size="A4", auto_bin=True) == (
+        "fit,duplexlong,monochrome,1x,paper=A4,bin=auto"
+    )
+
+
+def test_paper_size_persistence_in_config_presets_batches_and_balancer(tmp_path) -> None:
+    from core.config import ConfigManager
+    from core.models import PresetConfig
+
+    # 1. Config & PresetConfig round-trip with paper_size + auto_tray_bin
+    cfg_path = os.path.join(str(tmp_path), "config.json")
+    cfg_mgr = ConfigManager(config_path=cfg_path)
+    cfg = cfg_mgr.load()
+    cfg.auto_tray_bin = True
+    cfg.presets.append(
+        PresetConfig(
+            id="preset_b5_notes",
+            name="مذكرة B5",
+            duplex=DUPLEX_LONG,
+            color=COLOR_BW,
+            paper_size="B5",
+        )
+    )
+    cfg_mgr.save(cfg)
+
+    reloaded_cfg = cfg_mgr.load()
+    assert reloaded_cfg.auto_tray_bin is True
+    b5_preset = [p for p in reloaded_cfg.presets if p.id == "preset_b5_notes"][0]
+    assert b5_preset.paper_size == "B5"
+
+    # 2. batches.json round-trip with paper_size
+    batches_path = os.path.join(str(tmp_path), "batches.json")
+    bmgr = BatchManager(batches_path=batches_path)
+    pdf_file = tmp_path / "b5_book.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4")
+
+    job = PrintJob(
+        file_path=str(pdf_file),
+        file_name="b5_book.pdf",
+        file_type="PDF",
+        page_count=40,
+        page_count_exact=True,
+        copies=10,
+        duplex=DUPLEX_LONG,
+        color=COLOR_BW,
+        split_color_cover=True,
+        page_range="1-20",
+        paper_size="B5",
+    )
+    bmgr.save_batch(SavedBatch(name="باقة B5", items=[BatchFileItem.from_print_job(job)]))
+    reloaded_batches = bmgr.load_all()
+    assert reloaded_batches[0].items[0].paper_size == "B5"
+
+    # 3. Balancer propagates paper_size and auto_bin to both cover & body tasks
+    plan = build_dispatch_plan(
+        jobs=[job],
+        selected_printers=["BW-1"],
+        healthy_printers=["Color-1", "BW-1"],
+        color_printers=["Color-1"],
+        bw_printers=["BW-1"],
+        auto_bin=True,
+    )
+    assert not plan.skipped_jobs
+    assert len(plan.tasks) == 2
+    for task in plan.tasks:
+        assert task.paper_size == "B5"
+        assert task.auto_bin is True
+        assert task.collate is True
+
+
+

@@ -22,6 +22,9 @@ from core.models import (
     TASK_ROLE_BODY,
     TASK_ROLE_COVER,
     TASK_ROLE_FULL,
+    normalize_paper_size,
+    shift_page_range_for_body,
+    validate_page_range,
 )
 
 
@@ -77,14 +80,8 @@ def balance_jobs_by_pages(
 ) -> Tuple[Dict[str, List[PrintJob]], Dict[str, int]]:
     """Distribute whole jobs across printers using Greedy LPT by total page count.
 
-    Jobs are sorted descending by ``job.total_pages`` (pages * copies), and each
-    job is assigned to the printer with the minimum accumulated page load so far.
-
-    Example:
-        One 200-page file + ten 10-page files across 2 printers:
-        - Printer 1 gets the 200-page file (200 pages)
-        - Printer 2 gets all ten 10-page files (100 pages)
-        instead of splitting by file count (which would put 250 pages on one printer).
+    Jobs are sorted descending by ``job.total_pages`` (effective_pages * copies),
+    and each job is assigned to the printer with the minimum accumulated page load.
     """
     unique_printers: List[str] = []
     for p in printers:
@@ -137,24 +134,23 @@ def build_dispatch_plan(
     initial_loads: Optional[Dict[str, int]] = None,
     color_printers: Optional[Sequence[str]] = None,
     bw_printers: Optional[Sequence[str]] = None,
+    auto_bin: bool = False,
 ) -> DispatchPlan:
     """Create a full multi-printer dispatch plan for queued jobs.
 
     Rules:
-    1. If ``healthy_printers`` is provided, unhealthy printers are excluded and any
+    1. Validates ``job.page_range`` (records clear Arabic error in ``skipped_jobs`` if invalid).
+    2. If ``healthy_printers`` is provided, unhealthy printers are excluded and any
        job explicitly pinned to an unhealthy printer is recorded in ``skipped_jobs``.
-    2. Jobs with ``split_color_cover=True`` and ``page_count >= 2`` are split into:
-       - Cover task (page 1): routed to healthy ``color_printers`` with ``simplex`` + ``color``.
-       - Body task (pages 2..end): routed to healthy ``bw_printers`` (or ``selected_printers``
-         fallback) with ``duplexlong`` + ``monochrome``, keeping the same copies and ``collate``.
-    3. Jobs explicitly pinned to a healthy printer are always routed to that printer
-       and their page load is accounted for before balancing auto-routed jobs.
-    4. Auto-routed jobs (``assigned_printer == AUTO_PRINTER``):
-       - With 1 healthy selected printer: all go to that printer.
-       - With 2+ healthy selected printers:
-         * If ``enable_copy_splitting`` is True and ``job.copies >= 2``:
-           the job's copies are split evenly across all selected healthy printers.
-         * Otherwise: distributed via greedy LPT by total page count (or round-robin).
+    3. Jobs with ``split_color_cover=True`` and ``page_count >= 2``:
+       - If ``page_range`` includes page 1 (or is empty):
+         * Cover task (page 1): routed to healthy ``color_printers`` with ``simplex`` + ``color``
+           and ``page_range=""`` (custom range is ignored on the 1-page cover PDF).
+         * Body task (pages 2..end): routed to healthy ``bw_printers`` (or ``selected_printers``
+           fallback) with ``duplexlong`` + ``monochrome`` and shifted body ``page_range``.
+       - If ``page_range`` excludes page 1 (e.g. ``10-36``): cover split is skipped and the
+         job prints directly with its ``page_range`` on the selected printer(s).
+    4. Propagates ``paper_size`` and ``auto_bin`` to all generated ``DispatchTask`` items.
     """
     plan = DispatchPlan()
 
@@ -181,89 +177,112 @@ def build_dispatch_plan(
         loads[task.printer_name] += task.total_pages
         job_counts[task.printer_name] += 1
 
-    auto_single_or_whole_jobs: List[PrintJob] = []
-    auto_split_jobs: List[PrintJob] = []
-    cover_split_body_queue: List[Tuple[PrintJob, List[str], int]] = []
+    auto_single_or_whole_jobs: List[Tuple[PrintJob, str]] = []
+    auto_split_jobs: List[Tuple[PrintJob, str]] = []
+    # (job, target_bw_list, body_pages, shifted_body_range)
+    cover_split_body_queue: List[Tuple[PrintJob, List[str], int, str]] = []
 
-    # Step 1: Handle auto-split color cover jobs & explicitly pinned normal jobs
+    # Step 1: Validate page_range, handle auto-split color cover & pinned normal jobs
     for job in jobs:
         copies = max(1, int(job.copies))
+        norm_paper = normalize_paper_size(job.paper_size)
+        max_p = job.page_count if (job.page_count > 0 and job.page_count_exact) else None
+        is_valid_range, norm_range, range_err = validate_page_range(
+            job.page_range, max_pages=max_p
+        )
+        if not is_valid_range:
+            plan.skipped_jobs[job.job_id] = range_err
+            continue
 
         # 1A. Auto-split Color Cover (page 1 -> Color simplex, pages 2..end -> B&W duplex)
         if job.split_color_cover and job.page_count >= 2:
-            if not active_color_printers:
-                plan.skipped_jobs[job.job_id] = (
-                    "لا توجد طابعة ألوان جاهزة ومحددة في الإعدادات لفصل الغلاف (صفحة 1)"
-                )
-                continue
-
-            if job.assigned_printer and job.assigned_printer != AUTO_PRINTER:
-                if healthy_set is not None and job.assigned_printer not in healthy_set:
+            includes_p1, shifted_body_range, body_pages = shift_page_range_for_body(
+                norm_range, job.page_count
+            )
+            if includes_p1:
+                if not active_color_printers:
                     plan.skipped_jobs[job.job_id] = (
-                        "الطابعة المخصصة ({0}) غير متصلة أو بها خطأ".format(
-                            job.assigned_printer
-                        )
+                        "لا توجد طابعة ألوان جاهزة ومحددة في الإعدادات لفصل الغلاف (صفحة 1)"
                     )
                     continue
-                target_bw_list = [job.assigned_printer]
-            else:
-                target_bw_list = list(active_bw_printers)
 
-            if not target_bw_list:
-                plan.skipped_jobs[job.job_id] = (
-                    "لا توجد طابعة أبيض وأسود جاهزة لطباعة الصفحات الداخلية (من صفحة 2)"
-                )
-                continue
+                target_bw_list: List[str] = []
+                if body_pages > 0:
+                    if job.assigned_printer and job.assigned_printer != AUTO_PRINTER:
+                        if healthy_set is not None and job.assigned_printer not in healthy_set:
+                            plan.skipped_jobs[job.job_id] = (
+                                "الطابعة المخصصة ({0}) غير متصلة أو بها خطأ".format(
+                                    job.assigned_printer
+                                )
+                            )
+                            continue
+                        target_bw_list = [job.assigned_printer]
+                    else:
+                        target_bw_list = list(active_bw_printers)
 
-            # Schedule Cover (page 1) -> Color printer(s), simplex, color, same copies + collate
-            cover_path = job.cover_pdf_path or job.effective_pdf_path
-            if enable_copy_splitting and len(active_color_printers) >= 2 and copies >= 2:
-                for p in active_color_printers:
-                    _ensure_printer_tracked(p)
-                cover_splits = split_copies(copies, active_color_printers, initial_loads=loads)
-                for idx, (c_printer, c_copies) in enumerate(cover_splits, start=1):
+                    if not target_bw_list:
+                        plan.skipped_jobs[job.job_id] = (
+                            "لا توجد طابعة أبيض وأسود جاهزة لطباعة الصفحات الداخلية (من صفحة 2)"
+                        )
+                        continue
+
+                # Schedule Cover (page 1) -> Color printer(s), simplex, color, page_range=""
+                cover_path = job.cover_pdf_path or job.effective_pdf_path
+                if enable_copy_splitting and len(active_color_printers) >= 2 and copies >= 2:
+                    for p in active_color_printers:
+                        _ensure_printer_tracked(p)
+                    cover_splits = split_copies(copies, active_color_printers, initial_loads=loads)
+                    for idx, (c_printer, c_copies) in enumerate(cover_splits, start=1):
+                        _add_task(
+                            DispatchTask(
+                                job_id=job.job_id,
+                                file_name=job.file_name,
+                                pdf_path=cover_path,
+                                printer_name=c_printer,
+                                copies=c_copies,
+                                duplex=DUPLEX_SIMPLEX,
+                                color=COLOR_COLOR,
+                                scaling=job.scaling,
+                                page_count=1,
+                                part_index=idx,
+                                total_parts=len(cover_splits),
+                                task_role=TASK_ROLE_COVER,
+                                collate=True,
+                                page_range="",
+                                paper_size=norm_paper,
+                                auto_bin=bool(auto_bin),
+                            )
+                        )
+                else:
+                    for p in active_color_printers:
+                        _ensure_printer_tracked(p)
+                    chosen_color = min(active_color_printers, key=lambda p: loads[p])
                     _add_task(
                         DispatchTask(
                             job_id=job.job_id,
                             file_name=job.file_name,
                             pdf_path=cover_path,
-                            printer_name=c_printer,
-                            copies=c_copies,
+                            printer_name=chosen_color,
+                            copies=copies,
                             duplex=DUPLEX_SIMPLEX,
                             color=COLOR_COLOR,
                             scaling=job.scaling,
                             page_count=1,
-                            part_index=idx,
-                            total_parts=len(cover_splits),
+                            part_index=1,
+                            total_parts=1,
                             task_role=TASK_ROLE_COVER,
                             collate=True,
+                            page_range="",
+                            paper_size=norm_paper,
+                            auto_bin=bool(auto_bin),
                         )
                     )
-            else:
-                for p in active_color_printers:
-                    _ensure_printer_tracked(p)
-                chosen_color = min(active_color_printers, key=lambda p: loads[p])
-                _add_task(
-                    DispatchTask(
-                        job_id=job.job_id,
-                        file_name=job.file_name,
-                        pdf_path=cover_path,
-                        printer_name=chosen_color,
-                        copies=copies,
-                        duplex=DUPLEX_SIMPLEX,
-                        color=COLOR_COLOR,
-                        scaling=job.scaling,
-                        page_count=1,
-                        part_index=1,
-                        total_parts=1,
-                        task_role=TASK_ROLE_COVER,
-                        collate=True,
-                    )
-                )
 
-            # Queue Body (pages 2..end) for load-balanced B&W dispatch
-            cover_split_body_queue.append((job, target_bw_list, job.page_count - 1))
-            continue
+                if body_pages > 0:
+                    cover_split_body_queue.append(
+                        (job, target_bw_list, body_pages, shifted_body_range)
+                    )
+                continue
 
         # 1B. Normal job pinned to a specific printer
         pinned = job.assigned_printer
@@ -284,11 +303,14 @@ def build_dispatch_plan(
                     duplex=job.duplex,
                     color=job.color,
                     scaling=job.scaling,
-                    page_count=job.page_count if job.page_count > 0 else 1,
+                    page_count=job.effective_page_count,
                     part_index=1,
                     total_parts=1,
                     task_role=TASK_ROLE_FULL,
                     collate=True,
+                    page_range=norm_range,
+                    paper_size=norm_paper,
+                    auto_bin=bool(auto_bin),
                 )
             )
         else:
@@ -299,15 +321,15 @@ def build_dispatch_plan(
                 continue
 
             if enable_copy_splitting and len(active_printers) >= 2 and copies >= 2:
-                auto_split_jobs.append(job)
+                auto_split_jobs.append((job, norm_range))
             else:
-                auto_single_or_whole_jobs.append(job)
+                auto_single_or_whole_jobs.append((job, norm_range))
 
     # Step 2: Balance whole/single-copy auto jobs across active printers
     if auto_single_or_whole_jobs and active_printers:
         if len(active_printers) == 1:
             only_printer = active_printers[0]
-            for job in auto_single_or_whole_jobs:
+            for job, norm_range in auto_single_or_whole_jobs:
                 _add_task(
                     DispatchTask(
                         job_id=job.job_id,
@@ -318,20 +340,23 @@ def build_dispatch_plan(
                         duplex=job.duplex,
                         color=job.color,
                         scaling=job.scaling,
-                        page_count=job.page_count if job.page_count > 0 else 1,
+                        page_count=job.effective_page_count,
                         part_index=1,
                         total_parts=1,
                         task_role=TASK_ROLE_FULL,
                         collate=True,
+                        page_range=norm_range,
+                        paper_size=normalize_paper_size(job.paper_size),
+                        auto_bin=bool(auto_bin),
                     )
                 )
         elif enable_page_balancing:
             sorted_jobs = sorted(
                 auto_single_or_whole_jobs,
-                key=lambda j: j.total_pages,
+                key=lambda item: item[0].total_pages,
                 reverse=True,
             )
-            for job in sorted_jobs:
+            for job, norm_range in sorted_jobs:
                 target = min(active_printers, key=lambda p: loads[p])
                 _add_task(
                     DispatchTask(
@@ -343,15 +368,18 @@ def build_dispatch_plan(
                         duplex=job.duplex,
                         color=job.color,
                         scaling=job.scaling,
-                        page_count=job.page_count if job.page_count > 0 else 1,
+                        page_count=job.effective_page_count,
                         part_index=1,
                         total_parts=1,
                         task_role=TASK_ROLE_FULL,
                         collate=True,
+                        page_range=norm_range,
+                        paper_size=normalize_paper_size(job.paper_size),
+                        auto_bin=bool(auto_bin),
                     )
                 )
         else:
-            for idx, job in enumerate(auto_single_or_whole_jobs):
+            for idx, (job, norm_range) in enumerate(auto_single_or_whole_jobs):
                 target = active_printers[idx % len(active_printers)]
                 _add_task(
                     DispatchTask(
@@ -363,11 +391,14 @@ def build_dispatch_plan(
                         duplex=job.duplex,
                         color=job.color,
                         scaling=job.scaling,
-                        page_count=job.page_count if job.page_count > 0 else 1,
+                        page_count=job.effective_page_count,
                         part_index=1,
                         total_parts=1,
                         task_role=TASK_ROLE_FULL,
                         collate=True,
+                        page_range=norm_range,
+                        paper_size=normalize_paper_size(job.paper_size),
+                        auto_bin=bool(auto_bin),
                     )
                 )
 
@@ -375,17 +406,18 @@ def build_dispatch_plan(
     if auto_split_jobs and active_printers:
         sorted_split = sorted(
             auto_split_jobs,
-            key=lambda j: j.total_pages,
+            key=lambda item: item[0].total_pages,
             reverse=True,
         )
-        for job in sorted_split:
+        for job, norm_range in sorted_split:
             splits = split_copies(
                 total_copies=int(job.copies),
                 printers=active_printers,
                 initial_loads=loads,
             )
             total_parts = len(splits)
-            eff_pages = job.page_count if job.page_count > 0 else 1
+            eff_pages = job.effective_page_count
+            norm_paper = normalize_paper_size(job.paper_size)
             for part_idx, (printer_name, part_copies) in enumerate(splits, start=1):
                 _add_task(
                     DispatchTask(
@@ -402,21 +434,24 @@ def build_dispatch_plan(
                         total_parts=total_parts,
                         task_role=TASK_ROLE_FULL,
                         collate=True,
+                        page_range=norm_range,
+                        paper_size=norm_paper,
+                        auto_bin=bool(auto_bin),
                     )
                 )
 
     # Step 4: Dispatch B&W Body tasks (pages 2..end) of auto-split cover jobs
     if cover_split_body_queue:
-        # Process largest bodies first for optimal LPT balance across B&W printers
         cover_split_body_queue.sort(
             key=lambda entry: entry[2] * max(1, int(entry[0].copies)),
             reverse=True,
         )
-        for job, target_bw_list, body_pages in cover_split_body_queue:
+        for job, target_bw_list, body_pages, shifted_body_range in cover_split_body_queue:
             for p in target_bw_list:
                 _ensure_printer_tracked(p)
             copies = max(1, int(job.copies))
             body_path = job.body_pdf_path or job.effective_pdf_path
+            norm_paper = normalize_paper_size(job.paper_size)
 
             if enable_copy_splitting and len(target_bw_list) >= 2 and copies >= 2:
                 splits = split_copies(copies, target_bw_list, initial_loads=loads)
@@ -436,6 +471,9 @@ def build_dispatch_plan(
                             total_parts=len(splits),
                             task_role=TASK_ROLE_BODY,
                             collate=True,
+                            page_range=shifted_body_range,
+                            paper_size=norm_paper,
+                            auto_bin=bool(auto_bin),
                         )
                     )
             else:
@@ -459,6 +497,9 @@ def build_dispatch_plan(
                         total_parts=1,
                         task_role=TASK_ROLE_BODY,
                         collate=True,
+                        page_range=shifted_body_range,
+                        paper_size=norm_paper,
+                        auto_bin=bool(auto_bin),
                     )
                 )
 
