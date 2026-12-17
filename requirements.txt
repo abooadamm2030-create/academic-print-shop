@@ -14,5 +14,8 @@ pywin32==306
 Pillow==9.5.0
 img2pdf==0.5.1
 
+# Offline ECDSA P-256 asymmetric licensing (pure Python, zero Win7 DLL dependencies)
+ecdsa==0.18.0
+
 # Packaging (--onedir executable compatible with Windows 7 SP1; PyInstaller 6+ dropped Win7)
 pyinstaller==5.13.2

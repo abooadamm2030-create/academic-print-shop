@@ -105,8 +105,17 @@ from core.models import (
     shift_page_range_for_body,
     validate_page_range,
 )
+from core.licensing import (
+    APP_PRODUCT_NAME,
+    APP_VERSION,
+    LicenseManager,
+    LicenseStatus,
+    SUPPORT_WHATSAPP_BADGE,
+    SUPPORT_WHATSAPP_NUMBER,
+)
 from core.printer_manager import PrinterManager
 from ui.batch_dialog import LoadBatchDialog
+from ui.license_dialog import LicenseDialog
 from ui.settings_dialog import SettingsDialog
 
 
@@ -877,15 +886,21 @@ class DropQueueTable(QTableWidget):
 
 
 class MainWindow(QMainWindow):
-    """Main Arabic RTL window for fast batch printing and multi-printer load balancing."""
+    """Main Arabic RTL window for PrintFlow Pro batch printing and multi-printer load balancing."""
 
-    def __init__(self, config_manager: ConfigManager) -> None:
+    def __init__(
+        self,
+        config_manager: ConfigManager,
+        license_manager: Optional[LicenseManager] = None,
+    ) -> None:
         super().__init__()
         self.setLayoutDirection(Qt.RightToLeft)
         self.setAcceptDrops(True)
 
         self._config_manager = config_manager
         self._config: AppConfig = self._config_manager.load()
+        self._license_manager = license_manager or LicenseManager()
+        self._license_status: Optional[LicenseStatus] = None
         self._batch_manager = BatchManager()
         self._printer_manager = PrinterManager(
             sumatra_path=self._config.resolve_sumatra_path(),
@@ -906,13 +921,24 @@ class MainWindow(QMainWindow):
         self._is_printing = False
         self._updating_printer_list = False
 
-        self.setWindowTitle("نظام الطباعة السريعة وتوزيع الأحمال - المطبعة الأكاديمية")
+        self.setWindowTitle("{0} — نظام الطباعة الجماعية وتوزيع الأحمال".format(APP_PRODUCT_NAME))
         self.resize(1380, 840)
         self.setMinimumSize(1080, 700)
 
         self._build_ui()
         self._rebuild_preset_buttons()
         self._update_header_summary()
+
+        # Branded status bar with support WhatsApp badge
+        self.statusBar().setLayoutDirection(Qt.RightToLeft)
+        self.statusBar().showMessage(
+            "{0} v{1}  |  {2}".format(APP_PRODUCT_NAME, APP_VERSION, SUPPORT_WHATSAPP_BADGE)
+        )
+
+        # Evaluate offline license state & auto-open License Dialog if expired/unlicensed/tampered
+        self._refresh_license_status(auto_prompt=False)
+        if self._license_status is not None and not self._license_status.is_valid:
+            QTimer.singleShot(200, self._open_license_dialog)
 
         # Startup temp cleanup if enabled
         if self._config.auto_clean_temp:
@@ -924,6 +950,12 @@ class MainWindow(QMainWindow):
         self._printer_timer.setInterval(6000)
         self._printer_timer.timeout.connect(self._on_auto_refresh_timer)
         self._printer_timer.start()
+
+        # Periodic license & anti-clock-rollback check every 10 minutes
+        self._license_timer = QTimer(self)
+        self._license_timer.setInterval(600000)
+        self._license_timer.timeout.connect(self._on_periodic_license_check)
+        self._license_timer.start()
 
         # Print keyboard shortcuts (Ctrl+P / F5)
         QShortcut(QKeySequence("Ctrl+P"), self, activated=self._on_start_print)
@@ -970,6 +1002,11 @@ class MainWindow(QMainWindow):
         # 1. Top Header Bar
         main_layout.addWidget(self._build_header_bar())
 
+        # 1B. License Warning / Expiry Banner (shown when <= 7 days left or expired/tampered)
+        self.license_banner = self._build_license_banner()
+        self.license_banner.setVisible(False)
+        main_layout.addWidget(self.license_banner)
+
         # Content body
         body_widget = QWidget()
         body_layout = QVBoxLayout(body_widget)
@@ -1004,16 +1041,23 @@ class MainWindow(QMainWindow):
         header.setObjectName("HeaderBar")
         layout = QHBoxLayout(header)
         layout.setContentsMargins(16, 10, 16, 10)
-        layout.setSpacing(14)
+        layout.setSpacing(12)
 
-        title = QLabel("نظام الطباعة السريعة وتوزيع الأحمال")
+        title = QLabel(APP_PRODUCT_NAME)
         title.setObjectName("HeaderTitle")
 
         self.branch_badge = QLabel(self._config.branch_name)
         self.branch_badge.setObjectName("BranchBadge")
 
+        self.license_badge_label = QLabel("")
+        self.license_badge_label.setObjectName("LicenseBadgeActive")
+
         self.header_stats_label = QLabel("الملفات: 0  |  الصفحات: 0  |  إجمالي الطباعة: 0 صفحة")
         self.header_stats_label.setObjectName("HeaderStats")
+
+        self.license_btn = QPushButton("الترخيص والتفعيل")
+        self.license_btn.setObjectName("HeaderLicenseBtn")
+        self.license_btn.clicked.connect(self._open_license_dialog)
 
         self.settings_btn = QPushButton("الإعدادات والطابعات")
         self.settings_btn.setObjectName("HeaderSettingsBtn")
@@ -1021,10 +1065,31 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(title)
         layout.addWidget(self.branch_badge)
+        layout.addWidget(self.license_badge_label)
         layout.addStretch(1)
         layout.addWidget(self.header_stats_label)
+        layout.addWidget(self.license_btn)
         layout.addWidget(self.settings_btn)
         return header
+
+    def _build_license_banner(self) -> QFrame:
+        banner = QFrame()
+        banner.setObjectName("LicenseWarningBanner")
+        layout = QHBoxLayout(banner)
+        layout.setContentsMargins(16, 6, 16, 6)
+        layout.setSpacing(12)
+
+        self.license_banner_label = QLabel("")
+        self.license_banner_label.setObjectName("LicenseBannerTextWarn")
+        self.license_banner_label.setWordWrap(True)
+
+        self.license_banner_btn = QPushButton("تجديد / تفعيل الآن")
+        self.license_banner_btn.setObjectName("ActionBlueBtn")
+        self.license_banner_btn.clicked.connect(self._open_license_dialog)
+
+        layout.addWidget(self.license_banner_label, 1)
+        layout.addWidget(self.license_banner_btn)
+        return banner
 
     def _build_queue_panel(self) -> QWidget:
         panel = QWidget()
@@ -2440,10 +2505,83 @@ class MainWindow(QMainWindow):
         self.balance_preview_label.setText("\n".join(lines))
 
     # ------------------------------------------------------------------
+    # Offline License Guard & UI Banner
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _repolish_widget(widget: QWidget) -> None:
+        style = widget.style()
+        if style is not None:
+            style.unpolish(widget)
+            style.polish(widget)
+            widget.update()
+
+    def _refresh_license_status(self, auto_prompt: bool = False) -> LicenseStatus:
+        status = self._license_manager.check_license()
+        self._license_status = status
+
+        self.license_badge_label.setText(status.header_badge_text)
+        self.license_badge_label.setToolTip(status.message)
+
+        if status.is_valid and not status.is_warning:
+            self.license_badge_label.setObjectName("LicenseBadgeActive")
+            self.license_banner.setVisible(False)
+        elif status.is_valid and status.is_warning:
+            self.license_badge_label.setObjectName("LicenseBadgeWarn")
+            self.license_banner.setObjectName("LicenseWarningBanner")
+            self.license_banner_label.setObjectName("LicenseBannerTextWarn")
+            self.license_banner_label.setText(
+                "تنبيه: يتبقى {0} يوم فقط على انتهاء الترخيص (تاريخ الانتهاء: {1}) — {2}".format(
+                    status.days_remaining,
+                    status.expiry_date,
+                    SUPPORT_WHATSAPP_BADGE,
+                )
+            )
+            self.license_banner.setVisible(True)
+            self._repolish_widget(self.license_banner)
+            self._repolish_widget(self.license_banner_label)
+        else:
+            self.license_badge_label.setObjectName("LicenseBadgeError")
+            self.license_banner.setObjectName("LicenseExpiredBanner")
+            self.license_banner_label.setObjectName("LicenseBannerTextError")
+            self.license_banner_label.setText(
+                "{0} — {1}".format(status.message, SUPPORT_WHATSAPP_BADGE)
+            )
+            self.license_banner.setVisible(True)
+            self._repolish_widget(self.license_banner)
+            self._repolish_widget(self.license_banner_label)
+
+        self._repolish_widget(self.license_badge_label)
+
+        if not self._is_printing:
+            self.start_print_btn.setEnabled(bool(status.is_valid))
+
+        if auto_prompt and not status.is_valid:
+            self._open_license_dialog()
+        return status
+
+    def _on_periodic_license_check(self) -> None:
+        if not self._is_printing:
+            self._refresh_license_status(auto_prompt=False)
+
+    def _open_license_dialog(self) -> None:
+        if self._is_printing:
+            return
+        dlg = LicenseDialog(license_manager=self._license_manager, parent=self)
+        dlg.exec_()
+        status = self._refresh_license_status(auto_prompt=False)
+        self._append_log("حالة الترخيص: {0}".format(status.header_badge_text))
+
+    # ------------------------------------------------------------------
     # Printing Execution
     # ------------------------------------------------------------------
     def _on_start_print(self) -> None:
         if self._is_printing:
+            return
+
+        # Re-verify license & anti-clock-rollback before allowing any print batch
+        lic_status = self._refresh_license_status(auto_prompt=False)
+        if not lic_status.is_valid:
+            self._open_license_dialog()
             return
 
         pending_jobs = [
@@ -2576,7 +2714,8 @@ class MainWindow(QMainWindow):
 
     def _set_printing_state(self, printing: bool) -> None:
         self._is_printing = printing
-        self.start_print_btn.setEnabled(not printing)
+        license_ok = bool(self._license_status is not None and self._license_status.is_valid)
+        self.start_print_btn.setEnabled((not printing) and license_ok)
         self.stop_print_btn.setEnabled(printing)
         self.add_files_btn.setEnabled(not printing)
         self.add_folder_btn.setEnabled(not printing)
@@ -2594,6 +2733,7 @@ class MainWindow(QMainWindow):
         self.optimize_pdf_checkbox.setEnabled(not printing)
         self.global_split_cover_checkbox.setEnabled(not printing)
         self.n_up_rtl_checkbox.setEnabled(not printing)
+        self.license_btn.setEnabled(not printing)
         self.settings_btn.setEnabled(not printing)
         self.printers_list.setEnabled(not printing)
 
@@ -2705,6 +2845,7 @@ class MainWindow(QMainWindow):
             self._print_worker.wait(3000)
 
         self._printer_timer.stop()
+        self._license_timer.stop()
         if self._scan_worker is not None and self._scan_worker.isRunning():
             self._scan_worker.wait(2000)
         if self._refresh_worker is not None and self._refresh_worker.isRunning():

@@ -22,12 +22,13 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
 from core.config import ConfigManager
+from core.licensing import APP_PRODUCT_NAME, LicenseManager
 from ui.main_window import MainWindow
 from ui.theme import APP_STYLESHEET, get_arabic_app_font
 
 
 def main() -> int:
-    """Initialize PyQt5 Arabic RTL application and launch the main window."""
+    """Initialize PyQt5 Arabic RTL application and launch PrintFlow Pro."""
     # High-DPI support (safe on Windows 7 SP1, Windows 10, and Windows 11)
     if hasattr(Qt, "AA_EnableHighDpiScaling"):
         QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
@@ -35,16 +36,21 @@ def main() -> int:
         QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
     app = QApplication(sys.argv)
-    app.setApplicationName("Academic Print Shop Batch Printer")
+    app.setApplicationName(APP_PRODUCT_NAME)
     app.setLayoutDirection(Qt.RightToLeft)
     app.setFont(get_arabic_app_font())
     app.setStyleSheet(APP_STYLESHEET)
 
     config_manager = ConfigManager()
-    window = MainWindow(config_manager=config_manager)
+    license_manager = LicenseManager()
+    window = MainWindow(
+        config_manager=config_manager,
+        license_manager=license_manager,
+    )
     window.show()
     return app.exec_()
 
 
 if __name__ == "__main__":
     sys.exit(main())
+

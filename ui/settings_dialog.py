@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -34,6 +35,7 @@ from PyQt5.QtWidgets import (
 
 from core.config import AppConfig, get_app_dir, get_default_presets
 from core.converter import cleanup_temp_dir, find_soffice_executable
+from core.licensing import APP_PRODUCT_NAME, APP_VERSION, SUPPORT_WHATSAPP_BADGE
 from core.models import (
     COLOR_BW,
     COLOR_COLOR,
@@ -73,8 +75,8 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setLayoutDirection(Qt.RightToLeft)
-        self.setWindowTitle("إعدادات الفرع والطابعات والأزرار الجاهزة")
-        self.setMinimumSize(860, 600)
+        self.setWindowTitle("إعدادات {0} — الفرع والطابعات والأزرار الجاهزة".format(APP_PRODUCT_NAME))
+        self.setMinimumSize(860, 620)
 
         self._original_config = config
         self._config = copy.deepcopy(config)
@@ -202,6 +204,21 @@ class SettingsDialog(QDialog):
         paths_form.addRow("الملفات المؤقتة:", temp_row)
 
         layout.addWidget(paths_group)
+
+        # Support & Renewal Badge (PrintFlow Pro — WhatsApp 01000640799)
+        support_frame = QFrame()
+        support_frame.setObjectName("SupportBadgeFrame")
+        support_layout = QHBoxLayout(support_frame)
+        support_layout.setContentsMargins(12, 8, 12, 8)
+        about_lbl = QLabel("{0} v{1}".format(APP_PRODUCT_NAME, APP_VERSION))
+        about_lbl.setStyleSheet("color: #0F172A; font-weight: bold;")
+        support_lbl = QLabel(SUPPORT_WHATSAPP_BADGE)
+        support_lbl.setObjectName("SupportBadgeLabel")
+        support_layout.addWidget(about_lbl)
+        support_layout.addStretch(1)
+        support_layout.addWidget(support_lbl)
+        layout.addWidget(support_frame)
+
         layout.addStretch(1)
         return tab
 

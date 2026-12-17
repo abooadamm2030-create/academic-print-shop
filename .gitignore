@@ -22,6 +22,17 @@ config.json.tmp
 batches.json
 batches.json.bak
 batches.json.tmp
+license.dat
+license.dat.bak
+license.dat.tmp
+
+# Private owner-only signing keys & customer log (NEVER push to GitHub!)
+admin_keygen/private_key.pem
+admin_keygen/*.pem
+admin_keygen/customers_log.csv
+
+# Inno Setup compiled installer output
+Output/
 
 # Temporary converted/optimized PDFs
 temp/*

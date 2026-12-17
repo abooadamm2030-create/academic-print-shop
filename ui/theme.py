@@ -345,4 +345,82 @@ QTabBar::tab:selected {
     color: #1D4ED8;
     border-bottom-color: #FFFFFF;
 }
+
+QLabel#LicenseBadgeActive {
+    background-color: #064E3B;
+    color: #A7F3D0;
+    border: 1px solid #10B981;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-weight: bold;
+    font-size: 9.5pt;
+}
+
+QLabel#LicenseBadgeWarn {
+    background-color: #78350F;
+    color: #FEF3C7;
+    border: 1px solid #F59E0B;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-weight: bold;
+    font-size: 9.5pt;
+}
+
+QLabel#LicenseBadgeError {
+    background-color: #7F1D1D;
+    color: #FEE2E2;
+    border: 1px solid #EF4444;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-weight: bold;
+    font-size: 9.5pt;
+}
+
+QFrame#LicenseWarningBanner {
+    background-color: #FEF3C7;
+    border-bottom: 2px solid #F59E0B;
+}
+
+QFrame#LicenseExpiredBanner {
+    background-color: #FEE2E2;
+    border-bottom: 2px solid #DC2626;
+}
+
+QLabel#LicenseBannerTextWarn {
+    color: #92400E;
+    font-weight: bold;
+    font-size: 10pt;
+}
+
+QLabel#LicenseBannerTextError {
+    color: #991B1B;
+    font-weight: bold;
+    font-size: 10pt;
+}
+
+QFrame#SupportBadgeFrame {
+    background-color: #ECFDF5;
+    border: 1px solid #10B981;
+    border-radius: 6px;
+}
+
+QLabel#SupportBadgeLabel {
+    color: #065F46;
+    font-weight: bold;
+    font-size: 10.5pt;
+}
+
+QPushButton#HeaderLicenseBtn {
+    background-color: #0F766E;
+    color: #FFFFFF;
+    border: 1px solid #14B8A6;
+    border-radius: 6px;
+    padding: 7px 14px;
+    font-weight: bold;
+}
+
+QPushButton#HeaderLicenseBtn:hover {
+    background-color: #115E59;
+}
 """
+
