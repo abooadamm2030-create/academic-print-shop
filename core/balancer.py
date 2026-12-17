@@ -18,10 +18,12 @@ from core.models import (
     DUPLEX_SIMPLEX,
     DispatchPlan,
     DispatchTask,
+    PAGES_PER_SHEET_2,
     PrintJob,
     TASK_ROLE_BODY,
     TASK_ROLE_COVER,
     TASK_ROLE_FULL,
+    normalize_pages_per_sheet,
     normalize_paper_size,
     shift_page_range_for_body,
     validate_page_range,
@@ -186,6 +188,7 @@ def build_dispatch_plan(
     for job in jobs:
         copies = max(1, int(job.copies))
         norm_paper = normalize_paper_size(job.paper_size)
+        is_2up = normalize_pages_per_sheet(job.pages_per_sheet) == PAGES_PER_SHEET_2
         max_p = job.page_count if (job.page_count > 0 and job.page_count_exact) else None
         is_valid_range, norm_range, range_err = validate_page_range(
             job.page_range, max_pages=max_p
@@ -193,6 +196,10 @@ def build_dispatch_plan(
         if not is_valid_range:
             plan.skipped_jobs[job.job_id] = range_err
             continue
+
+        # When 2-Up imposition already filtered source pages into a temp PDF,
+        # SumatraPDF must print all pages of that temp PDF (do not re-apply page_range).
+        effective_task_range = "" if job.range_baked_in_pdf else norm_range
 
         # 1A. Auto-split Color Cover (page 1 -> Color simplex, pages 2..end -> B&W duplex)
         if job.split_color_cover and job.page_count >= 2:
@@ -206,8 +213,13 @@ def build_dispatch_plan(
                     )
                     continue
 
+                body_sheet_pages = (
+                    (body_pages + 1) // 2 if (is_2up and body_pages > 0) else body_pages
+                )
+                effective_body_range = "" if job.range_baked_in_pdf else shifted_body_range
+
                 target_bw_list: List[str] = []
-                if body_pages > 0:
+                if body_sheet_pages > 0:
                     if job.assigned_printer and job.assigned_printer != AUTO_PRINTER:
                         if healthy_set is not None and job.assigned_printer not in healthy_set:
                             plan.skipped_jobs[job.job_id] = (
@@ -278,9 +290,9 @@ def build_dispatch_plan(
                         )
                     )
 
-                if body_pages > 0:
+                if body_sheet_pages > 0:
                     cover_split_body_queue.append(
-                        (job, target_bw_list, body_pages, shifted_body_range)
+                        (job, target_bw_list, body_sheet_pages, effective_body_range)
                     )
                 continue
 
@@ -308,7 +320,7 @@ def build_dispatch_plan(
                     total_parts=1,
                     task_role=TASK_ROLE_FULL,
                     collate=True,
-                    page_range=norm_range,
+                    page_range=effective_task_range,
                     paper_size=norm_paper,
                     auto_bin=bool(auto_bin),
                 )
@@ -321,9 +333,9 @@ def build_dispatch_plan(
                 continue
 
             if enable_copy_splitting and len(active_printers) >= 2 and copies >= 2:
-                auto_split_jobs.append((job, norm_range))
+                auto_split_jobs.append((job, effective_task_range))
             else:
-                auto_single_or_whole_jobs.append((job, norm_range))
+                auto_single_or_whole_jobs.append((job, effective_task_range))
 
     # Step 2: Balance whole/single-copy auto jobs across active printers
     if auto_single_or_whole_jobs and active_printers:

@@ -16,6 +16,7 @@ import datetime
 import os
 import threading
 from typing import Dict, List, Optional, Sequence, Tuple
+import uuid
 
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QDragEnterEvent, QDragMoveEvent, QDropEvent, QKeySequence
@@ -57,6 +58,7 @@ from core.converter import (
     cleanup_files,
     cleanup_temp_dir,
     collect_supported_files,
+    create_2up_pdf,
     ensure_pdf_and_count,
     get_file_type_label,
     inspect_file_pages,
@@ -74,6 +76,10 @@ from core.models import (
     DUPLEX_SHORT,
     DUPLEX_SIMPLEX,
     DispatchTask,
+    PAGES_PER_SHEET_1,
+    PAGES_PER_SHEET_2,
+    PAGES_PER_SHEET_LABELS,
+    PAGES_PER_SHEET_ORDER,
     PAPER_DEFAULT,
     PAPER_SIZE_LABELS,
     PAPER_SIZE_ORDER,
@@ -92,6 +98,7 @@ from core.models import (
     TARGET_GROUP_COLOR,
     TASK_ROLE_BODY,
     TASK_ROLE_COVER,
+    normalize_pages_per_sheet,
     normalize_paper_size,
     requeue_jobs,
     reset_job_if_done,
@@ -110,12 +117,13 @@ COL_TYPE = 2
 COL_PAGES = 3
 COL_PAGE_RANGE = 4
 COL_PAPER_SIZE = 5
-COL_COPIES = 6
-COL_DUPLEX = 7
-COL_COLOR = 8
-COL_SPLIT_COVER = 9
-COL_PRINTER = 10
-COL_STATUS = 11
+COL_PAGES_PER_SHEET = 6
+COL_COPIES = 7
+COL_DUPLEX = 8
+COL_COLOR = 9
+COL_SPLIT_COVER = 10
+COL_PRINTER = 11
+COL_STATUS = 12
 
 
 def _format_mb(size_bytes: int) -> str:
@@ -139,6 +147,8 @@ class FileScanWorker(QThread):
         default_preset_id: str = "",
         default_page_range: str = "",
         default_paper_size: str = PAPER_DEFAULT,
+        default_pages_per_sheet: int = PAGES_PER_SHEET_1,
+        default_n_up_rtl: bool = True,
         batch_items: Optional[Sequence[BatchFileItem]] = None,
         copies_override: Optional[int] = None,
         parent: Optional[QWidget] = None,
@@ -153,6 +163,8 @@ class FileScanWorker(QThread):
         self._default_preset_id = default_preset_id
         self._default_page_range = str(default_page_range or "").strip()
         self._default_paper_size = normalize_paper_size(default_paper_size)
+        self._default_pages_per_sheet = normalize_pages_per_sheet(default_pages_per_sheet)
+        self._default_n_up_rtl = bool(default_n_up_rtl)
         self._batch_items = list(batch_items) if batch_items is not None else None
         self._copies_override = copies_override
 
@@ -190,6 +202,8 @@ class FileScanWorker(QThread):
                             split_color_cover=bool(item.split_color_cover),
                             page_range=str(item.page_range or "").strip(),
                             paper_size=normalize_paper_size(item.paper_size),
+                            pages_per_sheet=normalize_pages_per_sheet(item.pages_per_sheet),
+                            n_up_rtl=bool(item.n_up_rtl),
                         )
                     )
                 except ConversionError as exc:
@@ -211,6 +225,8 @@ class FileScanWorker(QThread):
                             split_color_cover=bool(item.split_color_cover),
                             page_range=str(item.page_range or "").strip(),
                             paper_size=normalize_paper_size(item.paper_size),
+                            pages_per_sheet=normalize_pages_per_sheet(item.pages_per_sheet),
+                            n_up_rtl=bool(item.n_up_rtl),
                         )
                     )
                     warnings.append("{0}: {1}".format(fname, exc))
@@ -245,6 +261,8 @@ class FileScanWorker(QThread):
                             split_color_cover=self._default_split_cover,
                             page_range=self._default_page_range,
                             paper_size=self._default_paper_size,
+                            pages_per_sheet=self._default_pages_per_sheet,
+                            n_up_rtl=self._default_n_up_rtl,
                         )
                     )
                 except ConversionError as exc:
@@ -266,6 +284,8 @@ class FileScanWorker(QThread):
                             split_color_cover=self._default_split_cover,
                             page_range=self._default_page_range,
                             paper_size=self._default_paper_size,
+                            pages_per_sheet=self._default_pages_per_sheet,
+                            n_up_rtl=self._default_n_up_rtl,
                         )
                     )
                     warnings.append("{0}: {1}".format(fname, exc))
@@ -385,6 +405,7 @@ class PrintBatchWorker(QThread):
 
             job.cover_pdf_path = None
             job.body_pdf_path = None
+            job.range_baked_in_pdf = False
             job_temps: List[str] = []
             temp_files_by_job[job.job_id] = job_temps
 
@@ -416,10 +437,15 @@ class PrintBatchWorker(QThread):
                     raise ConversionError(range_err)
                 job.page_range = norm_range
 
+                is_2up = normalize_pages_per_sheet(job.pages_per_sheet) == PAGES_PER_SHEET_2
+                target_2up_paper = job.paper_size if job.paper_size else "A4"
+
                 # Step 1B: Auto-Split Color Cover (only if page 1 is included in page_range)
                 should_split_cover = False
+                body_rng = ""
+                body_cnt = 0
                 if job.split_color_cover and exact_pages >= 2:
-                    includes_p1, _body_rng, _body_cnt = shift_page_range_for_body(
+                    includes_p1, body_rng, body_cnt = shift_page_range_for_body(
                         norm_range, exact_pages
                     )
                     if includes_p1:
@@ -474,6 +500,32 @@ class PrintBatchWorker(QThread):
                                 )
                             )
 
+                    # Apply 2-Up to the interior body pages (keeping cover full-size)
+                    if is_2up and body_cnt > 0:
+                        self.job_status_changed.emit(
+                            job.job_id, STATUS_CONVERTING, "تجهيز 2 في 1"
+                        )
+                        nup_body = os.path.join(
+                            self._temp_dir, "nup2_body_{0}.pdf".format(uuid.uuid4().hex[:10])
+                        )
+                        nup_sheets = create_2up_pdf(
+                            input_pdf=body_pdf,
+                            output_pdf=nup_body,
+                            target_paper=target_2up_paper,
+                            rtl=bool(job.n_up_rtl),
+                            page_range=body_rng,
+                        )
+                        job_temps.append(nup_body)
+                        body_pdf = nup_body
+                        job.range_baked_in_pdf = True
+                        self.log_message.emit(
+                            "تجهيز 2 في 1 للداخلي ({0}): {1} ورقة ({2})".format(
+                                job.file_name,
+                                nup_sheets,
+                                "عربي يمين-يسار" if job.n_up_rtl else "يسار-يمين",
+                            )
+                        )
+
                     job.cover_pdf_path = cover_pdf
                     job.body_pdf_path = body_pdf
                     self.log_message.emit(
@@ -488,16 +540,18 @@ class PrintBatchWorker(QThread):
                                 job.file_name
                             )
                         )
+                    active_pdf = pdf_path
                     # Step 1C: Heavy PDF Fast-Print Optimizer (normal non-split job)
                     if self._optimize_heavy_pdfs:
                         self.job_status_changed.emit(job.job_id, STATUS_OPTIMIZING, "")
                         try:
                             opt_pdf, orig_sz, new_sz = optimize_pdf_for_fast_print(
-                                pdf_path=pdf_path,
+                                pdf_path=active_pdf,
                                 temp_dir=self._temp_dir,
                                 target_dpi=self._optimize_dpi,
                                 monochrome=(job.color == COLOR_BW),
                             )
+                            active_pdf = opt_pdf
                             job.temp_pdf_path = opt_pdf
                             job_temps.append(opt_pdf)
                             self.log_message.emit(
@@ -513,6 +567,32 @@ class PrintBatchWorker(QThread):
                                     job.file_name, opt_exc
                                 )
                             )
+
+                    # Step 1D: 2-Up Imposition (after page_range & optional optimization)
+                    if is_2up:
+                        self.job_status_changed.emit(
+                            job.job_id, STATUS_CONVERTING, "تجهيز 2 في 1"
+                        )
+                        nup_pdf = os.path.join(
+                            self._temp_dir, "nup2_{0}.pdf".format(uuid.uuid4().hex[:10])
+                        )
+                        nup_sheets = create_2up_pdf(
+                            input_pdf=active_pdf,
+                            output_pdf=nup_pdf,
+                            target_paper=target_2up_paper,
+                            rtl=bool(job.n_up_rtl),
+                            page_range=norm_range,
+                        )
+                        job.temp_pdf_path = nup_pdf
+                        job.range_baked_in_pdf = True
+                        job_temps.append(nup_pdf)
+                        self.log_message.emit(
+                            "تجهيز 2 في 1 ({0}): {1} ورقة ({2})".format(
+                                job.file_name,
+                                nup_sheets,
+                                "عربي يمين-يسار" if job.n_up_rtl else "يسار-يمين",
+                            )
+                        )
 
                 ready_jobs.append(job)
             except ConversionError as exc:
@@ -1034,10 +1114,19 @@ class MainWindow(QMainWindow):
         )
         global_row1.addWidget(self.global_paper_size_combo)
 
+        global_row1.addWidget(QLabel("في الورقة:"))
+        self.global_pages_per_sheet_combo = QComboBox()
+        for key in PAGES_PER_SHEET_ORDER:
+            self.global_pages_per_sheet_combo.addItem(PAGES_PER_SHEET_LABELS[key], key)
+        self.global_pages_per_sheet_combo.setToolTip(
+            "1 صفحة = عادي | 2 في 1 = دمج ورقتين جنباً إلى جنب في ورقة واحدة بالعرض"
+        )
+        global_row1.addWidget(self.global_pages_per_sheet_combo)
+
         global_row1.addWidget(QLabel("نطاق الصفحات:"))
         self.global_page_range_edit = QLineEdit()
         self.global_page_range_edit.setPlaceholderText("الكل")
-        self.global_page_range_edit.setFixedWidth(95)
+        self.global_page_range_edit.setFixedWidth(90)
         self.global_page_range_edit.setAlignment(Qt.AlignCenter)
         self.global_page_range_edit.setToolTip(
             "اتركه فارغاً لطباعة كل الصفحات، أو أدخل نطاقاً مثل: 1-36 أو 5 أو 1-5,10-12"
@@ -1054,9 +1143,9 @@ class MainWindow(QMainWindow):
         global_row1.addStretch(1)
         global_outer.addLayout(global_row1)
 
-        # Row 2: Heavy PDF Optimizer + Auto-Split Color Cover checkboxes
+        # Row 2: Heavy PDF Optimizer + Auto-Split Color Cover + 2-Up RTL order checkboxes
         global_row2 = QHBoxLayout()
-        global_row2.setSpacing(18)
+        global_row2.setSpacing(16)
 
         self.optimize_pdf_checkbox = QCheckBox("تبسيط الملفات التقيلة للطباعة السريعة")
         self.optimize_pdf_checkbox.setChecked(self._config.optimize_heavy_pdfs)
@@ -1071,8 +1160,16 @@ class MainWindow(QMainWindow):
             "إرسال صفحة 1 تلقائياً لطابعة الألوان (وش واحد) والصفحات من 2 للنهاية لطابعات الأبيض والأسود (وش وضهر)"
         )
 
+        self.n_up_rtl_checkbox = QCheckBox("ترتيب عربي 2 في 1 (صفحة 1 يمين، 2 يسار)")
+        self.n_up_rtl_checkbox.setChecked(bool(self._config.n_up_rtl))
+        self.n_up_rtl_checkbox.setToolTip(
+            "عند اختيار (2 في 1): التفعيل يضع الصفحة الأولى يمين والثانية يسار للمذكرات العربية؛ الإلغاء يضع الأولى يسار والثانية يمين للمذكرات الإنجليزية"
+        )
+        self.n_up_rtl_checkbox.stateChanged.connect(self._on_n_up_rtl_toggled)
+
         global_row2.addWidget(self.optimize_pdf_checkbox)
         global_row2.addWidget(self.global_split_cover_checkbox)
+        global_row2.addWidget(self.n_up_rtl_checkbox)
         global_row2.addStretch(1)
         global_outer.addLayout(global_row2)
 
@@ -1094,7 +1191,7 @@ class MainWindow(QMainWindow):
         # Job Queue Table
         self.queue_table = DropQueueTable()
         self.queue_table.setLayoutDirection(Qt.RightToLeft)
-        self.queue_table.setColumnCount(12)
+        self.queue_table.setColumnCount(13)
         self.queue_table.setHorizontalHeaderLabels(
             [
                 "#",
@@ -1103,6 +1200,7 @@ class MainWindow(QMainWindow):
                 "الصفحات",
                 "نطاق الصفحات",
                 "مقاس الورق",
+                "في الورقة",
                 "النسخ",
                 "الوجهين",
                 "الألوان",
@@ -1124,14 +1222,15 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(COL_TYPE, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(COL_PAGES, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(COL_PAGE_RANGE, QHeaderView.Interactive)
-        header.resizeSection(COL_PAGE_RANGE, 95)
+        header.resizeSection(COL_PAGE_RANGE, 90)
         header.setSectionResizeMode(COL_PAPER_SIZE, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(COL_PAGES_PER_SHEET, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(COL_COPIES, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(COL_DUPLEX, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(COL_COLOR, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(COL_SPLIT_COVER, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(COL_PRINTER, QHeaderView.Interactive)
-        header.resizeSection(COL_PRINTER, 175)
+        header.resizeSection(COL_PRINTER, 170)
         header.setSectionResizeMode(COL_STATUS, QHeaderView.ResizeToContents)
 
         self.queue_table.paths_dropped.connect(self._enqueue_paths)
@@ -1282,6 +1381,11 @@ class MainWindow(QMainWindow):
         p_idx = self.global_paper_size_combo.findData(preset.paper_size)
         if p_idx >= 0:
             self.global_paper_size_combo.setCurrentIndex(p_idx)
+        n_idx = self.global_pages_per_sheet_combo.findData(
+            normalize_pages_per_sheet(preset.pages_per_sheet)
+        )
+        if n_idx >= 0:
+            self.global_pages_per_sheet_combo.setCurrentIndex(n_idx)
         if preset.copies > 1:
             self.global_copies_spin.setValue(preset.copies)
 
@@ -1300,6 +1404,8 @@ class MainWindow(QMainWindow):
             job.color = preset.color
             job.scaling = preset.scaling
             job.paper_size = normalize_paper_size(preset.paper_size)
+            job.pages_per_sheet = normalize_pages_per_sheet(preset.pages_per_sheet)
+            job.n_up_rtl = bool(self.n_up_rtl_checkbox.isChecked())
             job.preset_id = preset.id
             if preset.copies > 1:
                 job.copies = preset.copies
@@ -1549,6 +1655,10 @@ class MainWindow(QMainWindow):
         copies = int(self.global_copies_spin.value())
         split_cover = bool(self.global_split_cover_checkbox.isChecked())
         paper_size = normalize_paper_size(self.global_paper_size_combo.currentData())
+        pages_per_sheet = normalize_pages_per_sheet(
+            self.global_pages_per_sheet_combo.currentData()
+        )
+        n_up_rtl = bool(self.n_up_rtl_checkbox.isChecked())
         ok_rng, norm_rng, _rng_err = validate_page_range(self.global_page_range_edit.text())
         default_page_range = norm_rng if ok_rng else ""
 
@@ -1562,6 +1672,8 @@ class MainWindow(QMainWindow):
             default_preset_id=self._active_preset_id,
             default_page_range=default_page_range,
             default_paper_size=paper_size,
+            default_pages_per_sheet=pages_per_sheet,
+            default_n_up_rtl=n_up_rtl,
             parent=self,
         )
         self._scan_worker.files_ready.connect(self._on_files_scanned)
@@ -1678,7 +1790,21 @@ class MainWindow(QMainWindow):
         )
         self.queue_table.setCellWidget(row, COL_PAPER_SIZE, paper_combo)
 
-        # Col 6: Copies SpinBox
+        # Col 6: Pages Per Sheet ComboBox (1 صفحة / 2 في 1)
+        nup_combo = QComboBox()
+        for key in PAGES_PER_SHEET_ORDER:
+            nup_combo.addItem(PAGES_PER_SHEET_LABELS[key], key)
+        n_idx = nup_combo.findData(normalize_pages_per_sheet(job.pages_per_sheet))
+        if n_idx >= 0:
+            nup_combo.setCurrentIndex(n_idx)
+        nup_combo.currentIndexChanged.connect(
+            lambda _idx, jid=job.job_id, cb=nup_combo: self._on_job_pages_per_sheet_changed(
+                jid, normalize_pages_per_sheet(cb.currentData())
+            )
+        )
+        self.queue_table.setCellWidget(row, COL_PAGES_PER_SHEET, nup_combo)
+
+        # Col 7: Copies SpinBox
         copies_spin = QSpinBox()
         copies_spin.setRange(1, 9999)
         copies_spin.setValue(max(1, int(job.copies)))
@@ -1687,7 +1813,7 @@ class MainWindow(QMainWindow):
         )
         self.queue_table.setCellWidget(row, COL_COPIES, copies_spin)
 
-        # Col 7: Duplex ComboBox
+        # Col 8: Duplex ComboBox
         duplex_combo = QComboBox()
         for key in (DUPLEX_SIMPLEX, DUPLEX_LONG, DUPLEX_SHORT):
             duplex_combo.addItem(DUPLEX_LABELS[key], key)
@@ -1701,7 +1827,7 @@ class MainWindow(QMainWindow):
         )
         self.queue_table.setCellWidget(row, COL_DUPLEX, duplex_combo)
 
-        # Col 8: Color ComboBox
+        # Col 9: Color ComboBox
         color_combo = QComboBox()
         for key in (COLOR_BW, COLOR_COLOR):
             color_combo.addItem(COLOR_LABELS[key], key)
@@ -1715,7 +1841,7 @@ class MainWindow(QMainWindow):
         )
         self.queue_table.setCellWidget(row, COL_COLOR, color_combo)
 
-        # Col 9: Auto-Split Color Cover CheckBox
+        # Col 10: Auto-Split Color Cover CheckBox
         split_cell = self._create_centered_checkbox_cell(
             checked=bool(job.split_color_cover),
             tooltip="فصل صفحة 1 ألوان (وش واحد) والباقي أبيض وأسود (وش وضهر)",
@@ -1725,7 +1851,7 @@ class MainWindow(QMainWindow):
         )
         self.queue_table.setCellWidget(row, COL_SPLIT_COVER, split_cell)
 
-        # Col 10: Assigned Printer ComboBox
+        # Col 11: Assigned Printer ComboBox
         printer_combo = QComboBox()
         self._populate_job_printer_combo(printer_combo, job.assigned_printer)
         printer_combo.currentIndexChanged.connect(
@@ -1735,7 +1861,7 @@ class MainWindow(QMainWindow):
         )
         self.queue_table.setCellWidget(row, COL_PRINTER, printer_combo)
 
-        # Col 11: Status
+        # Col 12: Status
         status_item = QTableWidgetItem(job.status)
         status_item.setTextAlignment(Qt.AlignCenter)
         self.queue_table.setItem(row, COL_STATUS, status_item)
@@ -1812,6 +1938,14 @@ class MainWindow(QMainWindow):
             if idx >= 0:
                 paper_combo.setCurrentIndex(idx)
             paper_combo.blockSignals(False)
+
+        nup_combo = self.queue_table.cellWidget(row, COL_PAGES_PER_SHEET)
+        if isinstance(nup_combo, QComboBox):
+            nup_combo.blockSignals(True)
+            idx = nup_combo.findData(normalize_pages_per_sheet(job.pages_per_sheet))
+            if idx >= 0:
+                nup_combo.setCurrentIndex(idx)
+            nup_combo.blockSignals(False)
 
         copies_spin = self.queue_table.cellWidget(row, COL_COPIES)
         if isinstance(copies_spin, QSpinBox):
@@ -1927,6 +2061,17 @@ class MainWindow(QMainWindow):
             self._refresh_reset_row_ui(job)
             self._update_balance_preview()
 
+    def _on_job_pages_per_sheet_changed(self, job_id: str, pages_per_sheet: int) -> None:
+        job = self._jobs_by_id.get(job_id)
+        if job is None:
+            return
+        job.pages_per_sheet = normalize_pages_per_sheet(pages_per_sheet)
+        job.n_up_rtl = bool(self.n_up_rtl_checkbox.isChecked())
+        if reset_job_if_done(job):
+            self._refresh_reset_row_ui(job)
+        self._update_header_summary()
+        self._update_balance_preview()
+
     def _on_job_copies_changed(self, job_id: str, value: int) -> None:
         job = self._jobs_by_id.get(job_id)
         if job is None:
@@ -1977,6 +2122,13 @@ class MainWindow(QMainWindow):
         self._config.optimize_heavy_pdfs = bool(self.optimize_pdf_checkbox.isChecked())
         self._config_manager.save(self._config)
 
+    def _on_n_up_rtl_toggled(self) -> None:
+        rtl = bool(self.n_up_rtl_checkbox.isChecked())
+        self._config.n_up_rtl = rtl
+        self._config_manager.save(self._config)
+        for job in self._jobs:
+            job.n_up_rtl = rtl
+
     def _apply_global_settings(self, selected_only: bool) -> None:
         if self._is_printing:
             return
@@ -1995,6 +2147,10 @@ class MainWindow(QMainWindow):
         duplex = str(self.global_duplex_combo.currentData() or DUPLEX_LONG)
         color = str(self.global_color_combo.currentData() or COLOR_BW)
         paper_size = normalize_paper_size(self.global_paper_size_combo.currentData())
+        pages_per_sheet = normalize_pages_per_sheet(
+            self.global_pages_per_sheet_combo.currentData()
+        )
+        n_up_rtl = bool(self.n_up_rtl_checkbox.isChecked())
         split_cover = bool(self.global_split_cover_checkbox.isChecked())
 
         if selected_only:
@@ -2010,6 +2166,8 @@ class MainWindow(QMainWindow):
             job.duplex = duplex
             job.color = color
             job.paper_size = paper_size
+            job.pages_per_sheet = pages_per_sheet
+            job.n_up_rtl = n_up_rtl
             job.split_color_cover = split_cover
             job.page_range = norm_range
             reset_job_if_done(job)
@@ -2431,9 +2589,11 @@ class MainWindow(QMainWindow):
         self.apply_all_btn.setEnabled(not printing)
         self.apply_selected_btn.setEnabled(not printing)
         self.global_paper_size_combo.setEnabled(not printing)
+        self.global_pages_per_sheet_combo.setEnabled(not printing)
         self.global_page_range_edit.setEnabled(not printing)
         self.optimize_pdf_checkbox.setEnabled(not printing)
         self.global_split_cover_checkbox.setEnabled(not printing)
+        self.n_up_rtl_checkbox.setEnabled(not printing)
         self.settings_btn.setEnabled(not printing)
         self.printers_list.setEnabled(not printing)
 

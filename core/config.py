@@ -81,6 +81,7 @@ class AppConfig:
     optimize_heavy_pdfs: bool = False
     optimize_dpi: int = 175
     auto_tray_bin: bool = False
+    n_up_rtl: bool = True
     presets: List[PresetConfig] = field(default_factory=get_default_presets)
 
     def resolve_sumatra_path(self, app_dir: Optional[str] = None) -> str:
@@ -115,6 +116,7 @@ class AppConfig:
             "optimize_heavy_pdfs": bool(self.optimize_heavy_pdfs),
             "optimize_dpi": int(self.optimize_dpi),
             "auto_tray_bin": bool(self.auto_tray_bin),
+            "n_up_rtl": bool(self.n_up_rtl),
             "presets": [preset.to_dict() for preset in self.presets],
         }
 
@@ -165,6 +167,7 @@ class AppConfig:
             optimize_heavy_pdfs=bool(data.get("optimize_heavy_pdfs", False)),
             optimize_dpi=optimize_dpi,
             auto_tray_bin=bool(data.get("auto_tray_bin", False)),
+            n_up_rtl=bool(data.get("n_up_rtl", True)),
             presets=presets,
         )
 

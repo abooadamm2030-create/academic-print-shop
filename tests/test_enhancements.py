@@ -637,4 +637,260 @@ def test_paper_size_persistence_in_config_presets_batches_and_balancer(tmp_path)
         assert task.collate is True
 
 
+def test_create_2up_pdf_rtl_ltr_dimensions_and_page_range(tmp_path, monkeypatch) -> None:
+    import types
+    import core.converter as conv_mod
+    from core.converter import create_2up_pdf, get_landscape_paper_size_pt
+
+    # 1. Verify landscape dimensions in PDF points
+    assert get_landscape_paper_size_pt("A4") == (842.0, 595.0)
+    assert get_landscape_paper_size_pt("B5") == (728.5, 516.0)
+    assert get_landscape_paper_size_pt("A5") == (595.0, 420.0)
+    assert get_landscape_paper_size_pt("A3") == (1191.0, 842.0)
+    assert get_landscape_paper_size_pt("") == (842.0, 595.0)
+    assert get_landscape_paper_size_pt("auto") == (842.0, 595.0)
+
+    # 2. Build a lightweight mock fitz module to verify exact Rect placement & page count
+    created_docs = []
+
+    class _FakeRect:
+        def __init__(self, x0, y0, x1, y1):
+            self.x0 = float(x0)
+            self.y0 = float(y0)
+            self.x1 = float(x1)
+            self.y1 = float(y1)
+
+    class _FakeOutPage:
+        def __init__(self, width, height):
+            self.width = float(width)
+            self.height = float(height)
+            self.placements = []
+
+        def show_pdf_page(self, rect, src_doc, pno, keep_proportion=True):
+            self.placements.append((rect, int(pno), bool(keep_proportion)))
+
+    class _FakeDoc:
+        def __init__(self, path=None, page_count=0):
+            self.path = path
+            self.needs_pass = False
+            self._pages = []
+            self._src_page_count = page_count
+            self.saved_kwargs = None
+
+        @property
+        def page_count(self):
+            return self._src_page_count if self.path is not None else len(self._pages)
+
+        def new_page(self, width=842.0, height=595.0):
+            page = _FakeOutPage(width, height)
+            self._pages.append(page)
+            return page
+
+        def save(self, out_path, **kwargs):
+            self.saved_kwargs = kwargs
+            with open(out_path, "wb") as fh:
+                fh.write(b"%PDF-1.4\n%2up-mock\n")
+
+        def close(self):
+            pass
+
+    def _fake_open(path=None):
+        if path is None:
+            doc = _FakeDoc(path=None)
+            created_docs.append(doc)
+            return doc
+        return _FakeDoc(path=path, page_count=10)
+
+    fake_fitz = types.SimpleNamespace(Rect=_FakeRect, open=_fake_open)
+    monkeypatch.setattr(conv_mod, "fitz", fake_fitz)
+
+    src_pdf = tmp_path / "book_10p.pdf"
+    src_pdf.write_bytes(b"%PDF-1.4")
+
+    # 2a. RTL with page_range="1-5" on a 10-page PDF -> 3 sheets (ceil(5/2)) on B5 landscape
+    out_rtl = tmp_path / "out_rtl_b5.pdf"
+    sheets_rtl = create_2up_pdf(
+        input_pdf=str(src_pdf),
+        output_pdf=str(out_rtl),
+        target_paper="B5",
+        rtl=True,
+        page_range="1-5",
+    )
+    assert sheets_rtl == 3
+    assert out_rtl.is_file()
+    rtl_doc = created_docs[-1]
+    assert len(rtl_doc._pages) == 3
+    # Verify B5 landscape dimensions (728.5 x 516.0)
+    assert rtl_doc._pages[0].width == 728.5
+    assert rtl_doc._pages[0].height == 516.0
+    # Sheet 1: source page 0 (page 1) on RIGHT, source page 1 (page 2) on LEFT
+    p0_first_rect, p0_first_pno, p0_first_kp = rtl_doc._pages[0].placements[0]
+    p0_second_rect, p0_second_pno, p0_second_kp = rtl_doc._pages[0].placements[1]
+    assert p0_first_pno == 0 and p0_second_pno == 1
+    assert p0_first_kp is True and p0_second_kp is True
+    assert p0_first_rect.x0 > p0_second_rect.x0  # RTL: first page is on the right half
+    # Sheet 2: source pages 2, 3
+    assert [p[1] for p in rtl_doc._pages[1].placements] == [2, 3]
+    # Sheet 3 (odd last page): only source page 4 placed on the RIGHT half
+    assert len(rtl_doc._pages[2].placements) == 1
+    assert rtl_doc._pages[2].placements[0][1] == 4
+    assert rtl_doc._pages[2].placements[0][0].x0 == p0_first_rect.x0
+    assert rtl_doc.saved_kwargs == {"garbage": 4, "deflate": True}
+
+    # 2b. LTR on A4 landscape -> first page on LEFT, second page on RIGHT
+    out_ltr = tmp_path / "out_ltr_a4.pdf"
+    sheets_ltr = create_2up_pdf(
+        input_pdf=str(src_pdf),
+        output_pdf=str(out_ltr),
+        target_paper="A4",
+        rtl=False,
+        page_range="1-4",
+    )
+    assert sheets_ltr == 2
+    ltr_doc = created_docs[-1]
+    assert ltr_doc._pages[0].width == 842.0
+    assert ltr_doc._pages[0].height == 595.0
+    ltr_first_rect, ltr_first_pno, _ = ltr_doc._pages[0].placements[0]
+    ltr_second_rect, ltr_second_pno, _ = ltr_doc._pages[0].placements[1]
+    assert ltr_first_pno == 0 and ltr_second_pno == 1
+    assert ltr_first_rect.x0 < ltr_second_rect.x0  # LTR: first page is on the left half
+
+
+def test_2up_load_balancing_config_presets_and_batches(tmp_path) -> None:
+    from core.config import ConfigManager
+    from core.models import (
+        PAGES_PER_SHEET_1,
+        PAGES_PER_SHEET_2,
+        PresetConfig,
+        STATUS_DONE,
+        STATUS_WAITING,
+        normalize_pages_per_sheet,
+        reset_job_if_done,
+    )
+
+    # 1. Normalization & effective_page_count (ceil(pages / 2))
+    assert normalize_pages_per_sheet(1) == PAGES_PER_SHEET_1
+    assert normalize_pages_per_sheet(2) == PAGES_PER_SHEET_2
+    assert normalize_pages_per_sheet("2") == PAGES_PER_SHEET_2
+    assert normalize_pages_per_sheet(99) == PAGES_PER_SHEET_1
+
+    pdf_file = tmp_path / "notes_101p.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4")
+
+    job_normal = PrintJob(
+        file_path=str(pdf_file),
+        file_name="notes_101p.pdf",
+        file_type="PDF",
+        page_count=101,
+        page_count_exact=True,
+        copies=2,
+        pages_per_sheet=PAGES_PER_SHEET_1,
+    )
+    assert job_normal.effective_page_count == 101
+
+    job_2up = PrintJob(
+        file_path=str(pdf_file),
+        file_name="notes_101p.pdf",
+        file_type="PDF",
+        page_count=101,
+        page_count_exact=True,
+        copies=2,
+        pages_per_sheet=PAGES_PER_SHEET_2,
+        n_up_rtl=True,
+    )
+    assert job_2up.effective_page_count == 51  # ceil(101 / 2)
+
+    job_2up_range = PrintJob(
+        file_path=str(pdf_file),
+        file_name="notes_101p.pdf",
+        file_type="PDF",
+        page_count=101,
+        page_count_exact=True,
+        copies=4,
+        page_range="1-35",
+        pages_per_sheet=PAGES_PER_SHEET_2,
+        range_baked_in_pdf=True,
+        status=STATUS_DONE,
+    )
+    assert job_2up_range.effective_page_count == 18  # ceil(35 / 2)
+
+    # Auto-reset STATUS_DONE when editing pages_per_sheet
+    assert reset_job_if_done(job_2up_range) is True
+    assert job_2up_range.status == STATUS_WAITING
+
+    # 2. Balancer uses ceil(pages / 2) & clears task.page_range when range_baked_in_pdf=True
+    plan = build_dispatch_plan(
+        jobs=[job_2up_range],
+        selected_printers=["BW-1", "BW-2"],
+        healthy_printers=["BW-1", "BW-2"],
+        enable_page_balancing=True,
+        enable_copy_splitting=True,
+    )
+    assert not plan.skipped_jobs
+    assert len(plan.tasks) == 2
+    for t in plan.tasks:
+        assert t.page_count == 18
+        assert t.copies == 2
+        assert t.total_pages == 36
+        assert t.page_range == ""  # baked into 2-up temp PDF, not re-sliced by SumatraPDF
+
+    # 3. Split-cover + 2-Up: cover stays 1 sheet (color simplex), body is ceil((41-1)/2) = 20 sheets
+    job_split_2up = PrintJob(
+        file_path=str(pdf_file),
+        file_name="cover_and_body.pdf",
+        file_type="PDF",
+        page_count=41,
+        page_count_exact=True,
+        copies=5,
+        split_color_cover=True,
+        pages_per_sheet=PAGES_PER_SHEET_2,
+        range_baked_in_pdf=True,
+    )
+    split_plan = build_dispatch_plan(
+        jobs=[job_split_2up],
+        selected_printers=["BW-1"],
+        healthy_printers=["Color-1", "BW-1"],
+        color_printers=["Color-1"],
+        bw_printers=["BW-1"],
+    )
+    assert not split_plan.skipped_jobs
+    assert len(split_plan.tasks) == 2
+    cover_task = [t for t in split_plan.tasks if t.printer_name == "Color-1"][0]
+    body_task = [t for t in split_plan.tasks if t.printer_name == "BW-1"][0]
+    assert cover_task.page_count == 1
+    assert cover_task.duplex == DUPLEX_SIMPLEX
+    assert body_task.page_count == 20  # ceil(40 / 2)
+    assert body_task.page_range == ""
+
+    # 4. Config, PresetConfig, and batches.json round-trip for pages_per_sheet & n_up_rtl
+    cfg_path = os.path.join(str(tmp_path), "config.json")
+    cfg_mgr = ConfigManager(config_path=cfg_path)
+    cfg = cfg_mgr.load()
+    cfg.n_up_rtl = False
+    cfg.presets.append(
+        PresetConfig(
+            id="preset_2up_summary",
+            name="ملخص 2 في 1",
+            duplex=DUPLEX_LONG,
+            color=COLOR_BW,
+            paper_size="A4",
+            pages_per_sheet=PAGES_PER_SHEET_2,
+        )
+    )
+    cfg_mgr.save(cfg)
+    reloaded_cfg = cfg_mgr.load()
+    assert reloaded_cfg.n_up_rtl is False
+    p2up = [p for p in reloaded_cfg.presets if p.id == "preset_2up_summary"][0]
+    assert p2up.pages_per_sheet == PAGES_PER_SHEET_2
+
+    batches_path = os.path.join(str(tmp_path), "batches.json")
+    bmgr = BatchManager(batches_path=batches_path)
+    job_2up.n_up_rtl = False
+    bmgr.save_batch(SavedBatch(name="باقة 2 في 1", items=[BatchFileItem.from_print_job(job_2up)]))
+    reloaded_batches = bmgr.load_all()
+    assert reloaded_batches[0].items[0].pages_per_sheet == PAGES_PER_SHEET_2
+    assert reloaded_batches[0].items[0].n_up_rtl is False
+
+
+
 

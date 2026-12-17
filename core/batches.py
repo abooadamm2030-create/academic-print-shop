@@ -19,10 +19,12 @@ from core.models import (
     COLOR_LABELS,
     DUPLEX_LABELS,
     DUPLEX_LONG,
+    PAGES_PER_SHEET_1,
     PAPER_DEFAULT,
     PrintJob,
     SCALING_FIT,
     SCALING_LABELS,
+    normalize_pages_per_sheet,
     normalize_paper_size,
 )
 
@@ -40,6 +42,8 @@ class BatchFileItem:
     split_color_cover: bool = False
     page_range: str = ""
     paper_size: str = PAPER_DEFAULT
+    pages_per_sheet: int = PAGES_PER_SHEET_1
+    n_up_rtl: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -52,6 +56,8 @@ class BatchFileItem:
             "split_color_cover": bool(self.split_color_cover),
             "page_range": str(self.page_range or "").strip(),
             "paper_size": normalize_paper_size(self.paper_size),
+            "pages_per_sheet": normalize_pages_per_sheet(self.pages_per_sheet),
+            "n_up_rtl": bool(self.n_up_rtl),
         }
 
     @classmethod
@@ -79,6 +85,10 @@ class BatchFileItem:
             split_color_cover=bool(data.get("split_color_cover", False)),
             page_range=str(data.get("page_range") or "").strip(),
             paper_size=normalize_paper_size(data.get("paper_size", PAPER_DEFAULT)),
+            pages_per_sheet=normalize_pages_per_sheet(
+                data.get("pages_per_sheet", PAGES_PER_SHEET_1)
+            ),
+            n_up_rtl=bool(data.get("n_up_rtl", True)),
         )
 
     @classmethod
@@ -93,6 +103,8 @@ class BatchFileItem:
             split_color_cover=bool(job.split_color_cover),
             page_range=str(job.page_range or "").strip(),
             paper_size=normalize_paper_size(job.paper_size),
+            pages_per_sheet=normalize_pages_per_sheet(job.pages_per_sheet),
+            n_up_rtl=bool(job.n_up_rtl),
         )
 
 

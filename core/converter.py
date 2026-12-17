@@ -22,7 +22,12 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Iterable, List, Optional, Sequence, Tuple
 
-from core.models import IMAGE_EXTENSIONS, SUPPORTED_EXTENSIONS
+from core.models import (
+    IMAGE_EXTENSIONS,
+    SUPPORTED_EXTENSIONS,
+    expand_page_range,
+    normalize_paper_size,
+)
 
 # Optional runtime imports (guarded for Windows/Linux cross-environment testing)
 try:
@@ -777,6 +782,133 @@ def split_pdf_cover_and_body(
         )
     finally:
         for d in (cover_doc, body_doc, src):
+            if d is not None:
+                try:
+                    d.close()
+                except Exception:
+                    pass
+
+
+# Landscape sheet dimensions in PDF points (width x height, 72 pt = 1 inch)
+_LANDSCAPE_PAPER_PT = {
+    "A4": (842.0, 595.0),
+    "B5": (728.5, 516.0),
+    "A5": (595.0, 420.0),
+    "A3": (1191.0, 842.0),
+}
+
+
+def get_landscape_paper_size_pt(target_paper: str = "A4") -> Tuple[float, float]:
+    """Return landscape (width_pt, height_pt) for the requested paper size (defaults to A4)."""
+    norm = normalize_paper_size(target_paper)
+    return _LANDSCAPE_PAPER_PT.get(norm, _LANDSCAPE_PAPER_PT["A4"])
+
+
+def create_2up_pdf(
+    input_pdf: str,
+    output_pdf: str,
+    target_paper: str = "A4",
+    rtl: bool = True,
+    page_range: str = "",
+    margin_pt: float = 12.0,
+    gap_pt: float = 10.0,
+) -> int:
+    """Impose 2 source PDF pages side-by-side onto landscape sheets using PyMuPDF.
+
+    Preserves crisp vector text/graphics and aspect ratio via ``show_pdf_page()``.
+    - ``rtl=True`` (Arabic default): places first/odd page on the RIGHT half and
+      second/even page on the LEFT half.
+    - ``rtl=False`` (LTR): places first/odd page on the LEFT half and second/even
+      page on the RIGHT half.
+    - ``page_range`` (optional): if provided, filters source pages BEFORE imposing
+      so the resulting 2-up PDF contains only the requested pages.
+
+    Returns:
+        Number of output 2-up landscape pages written (``ceil(selected_pages / 2)``).
+    """
+    if fitz is None:
+        raise ConversionError(
+            "مكتبة PyMuPDF (fitz) غير مثبتة. يتعذر تجهيز طباعة ورقتين في الورقة (2 في 1)."
+        )
+    if not input_pdf or not os.path.isfile(input_pdf):
+        raise ConversionError("ملف PDF غير موجود لتجهيز 2 في 1: {0}".format(input_pdf))
+
+    parent = os.path.dirname(os.path.abspath(output_pdf))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    sheet_w, sheet_h = get_landscape_paper_size_pt(target_paper)
+    margin = max(0.0, float(margin_pt))
+    gap = max(0.0, float(gap_pt))
+    half_w = (sheet_w - (2.0 * margin) - gap) / 2.0
+    slot_h = sheet_h - (2.0 * margin)
+
+    left_rect = fitz.Rect(margin, margin, margin + half_w, margin + slot_h)
+    right_rect = fitz.Rect(margin + half_w + gap, margin, sheet_w - margin, margin + slot_h)
+
+    src_doc = None
+    out_doc = None
+    try:
+        src_doc = fitz.open(input_pdf)
+        if getattr(src_doc, "needs_pass", False):
+            raise ConversionError("ملف PDF محمي بكلمة مرور ولا يمكن تجهيزه 2 في 1.")
+
+        total_src = int(src_doc.page_count)
+        if total_src <= 0:
+            raise ConversionError("ملف PDF فارغ (0 صفحات).")
+
+        # Determine 0-based source page indices (applying page_range before 2-up imposition)
+        if page_range and page_range.strip():
+            selected_1based = expand_page_range(page_range, total_src)
+            src_indices = [p - 1 for p in selected_1based if 1 <= p <= total_src]
+        else:
+            src_indices = list(range(total_src))
+
+        if not src_indices:
+            raise ConversionError("نطاق الصفحات المحدد لا يطابق أي صفحة داخل الملف.")
+
+        out_doc = fitz.open()
+        for idx in range(0, len(src_indices), 2):
+            first_pno = src_indices[idx]
+            second_pno = src_indices[idx + 1] if (idx + 1) < len(src_indices) else None
+
+            out_page = out_doc.new_page(width=sheet_w, height=sheet_h)
+
+            if rtl:
+                first_rect = right_rect
+                second_rect = left_rect
+            else:
+                first_rect = left_rect
+                second_rect = right_rect
+
+            try:
+                out_page.show_pdf_page(first_rect, src_doc, first_pno, keep_proportion=True)
+            except TypeError:
+                out_page.show_pdf_page(first_rect, src_doc, first_pno)
+
+            if second_pno is not None:
+                try:
+                    out_page.show_pdf_page(second_rect, src_doc, second_pno, keep_proportion=True)
+                except TypeError:
+                    out_page.show_pdf_page(second_rect, src_doc, second_pno)
+
+        out_pages = int(out_doc.page_count)
+        out_doc.save(output_pdf, garbage=4, deflate=True)
+
+        if not os.path.isfile(output_pdf) or os.path.getsize(output_pdf) == 0:
+            raise ConversionError("فشل حفظ ملف PDF بعد دمج ورقتين في الورقة.")
+
+        return out_pages
+    except ConversionError:
+        cleanup_file(output_pdf)
+        raise
+    except Exception as exc:
+        cleanup_file(output_pdf)
+        raise ConversionError(
+            "تعذر تجهيز 2 في 1 للملف ({0}): {1}".format(os.path.basename(input_pdf), exc)
+        )
+    finally:
+        for d in (out_doc, src_doc):
             if d is not None:
                 try:
                     d.close()

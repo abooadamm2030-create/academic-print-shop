@@ -42,6 +42,9 @@ from core.models import (
     DUPLEX_LONG,
     DUPLEX_SHORT,
     DUPLEX_SIMPLEX,
+    PAGES_PER_SHEET_1,
+    PAGES_PER_SHEET_LABELS,
+    PAGES_PER_SHEET_ORDER,
     PAPER_DEFAULT,
     PAPER_SIZE_LABELS,
     PAPER_SIZE_ORDER,
@@ -55,6 +58,7 @@ from core.models import (
     TARGET_GROUP_COLOR,
     TARGET_GROUP_LABELS,
     TARGET_GROUP_MANUAL,
+    normalize_pages_per_sheet,
 )
 
 
@@ -252,7 +256,7 @@ class SettingsDialog(QDialog):
         toolbar.addWidget(reset_btn)
         layout.addLayout(toolbar)
 
-        self.presets_table = QTableWidget(0, 8)
+        self.presets_table = QTableWidget(0, 9)
         self.presets_table.setLayoutDirection(Qt.RightToLeft)
         self.presets_table.setHorizontalHeaderLabels(
             [
@@ -263,12 +267,13 @@ class SettingsDialog(QDialog):
                 "توجيه الطابعات",
                 "المقياس",
                 "مقاس الورق",
+                "في الورقة",
                 "اختصار",
             ]
         )
         header = self.presets_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col in range(1, 8):
+        for col in range(1, 9):
             header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
         self.presets_table.verticalHeader().setDefaultSectionSize(38)
         layout.addWidget(self.presets_table, 1)
@@ -396,9 +401,17 @@ class SettingsDialog(QDialog):
             paper_combo.setCurrentIndex(idx)
         self.presets_table.setCellWidget(row, 6, paper_combo)
 
+        nup_combo = QComboBox()
+        for key in PAGES_PER_SHEET_ORDER:
+            nup_combo.addItem(PAGES_PER_SHEET_LABELS[key], key)
+        idx = nup_combo.findData(normalize_pages_per_sheet(preset.pages_per_sheet))
+        if idx >= 0:
+            nup_combo.setCurrentIndex(idx)
+        self.presets_table.setCellWidget(row, 7, nup_combo)
+
         shortcut_item = QTableWidgetItem(preset.shortcut)
         shortcut_item.setTextAlignment(Qt.AlignCenter)
-        self.presets_table.setItem(row, 7, shortcut_item)
+        self.presets_table.setItem(row, 8, shortcut_item)
 
     def _add_preset_row(self) -> None:
         new_preset = PresetConfig(
@@ -547,7 +560,8 @@ class SettingsDialog(QDialog):
             group_combo = self.presets_table.cellWidget(row, 4)
             scaling_combo = self.presets_table.cellWidget(row, 5)
             paper_combo = self.presets_table.cellWidget(row, 6)
-            shortcut_item = self.presets_table.item(row, 7)
+            nup_combo = self.presets_table.cellWidget(row, 7)
+            shortcut_item = self.presets_table.item(row, 8)
 
             presets.append(
                 PresetConfig(
@@ -563,6 +577,11 @@ class SettingsDialog(QDialog):
                         str(paper_combo.currentData() or PAPER_DEFAULT)
                         if isinstance(paper_combo, QComboBox)
                         else PAPER_DEFAULT
+                    ),
+                    pages_per_sheet=(
+                        normalize_pages_per_sheet(nup_combo.currentData())
+                        if isinstance(nup_combo, QComboBox)
+                        else PAGES_PER_SHEET_1
                     ),
                 )
             )

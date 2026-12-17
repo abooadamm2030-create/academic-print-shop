@@ -88,6 +88,30 @@ def normalize_paper_size(raw: object) -> str:
     return _PAPER_CANONICAL_MAP.get(lowered, PAPER_DEFAULT)
 
 
+# N-Up / pages per sheet options (1 = normal, 2 = 2-Up side-by-side)
+PAGES_PER_SHEET_1 = 1
+PAGES_PER_SHEET_2 = 2
+
+PAGES_PER_SHEET_ORDER = (
+    PAGES_PER_SHEET_1,
+    PAGES_PER_SHEET_2,
+)
+
+PAGES_PER_SHEET_LABELS = {
+    PAGES_PER_SHEET_1: "1 صفحة",
+    PAGES_PER_SHEET_2: "2 في 1",
+}
+
+
+def normalize_pages_per_sheet(raw: object) -> int:
+    """Normalize pages_per_sheet into 1 (normal) or 2 (2-Up)."""
+    try:
+        val = int(raw)  # type: ignore
+    except (TypeError, ValueError):
+        return PAGES_PER_SHEET_1
+    return PAGES_PER_SHEET_2 if val == 2 else PAGES_PER_SHEET_1
+
+
 # Job statuses (Arabic UI display)
 STATUS_WAITING = "في الانتظار"
 STATUS_CONVERTING = "جاري التحويل"
@@ -375,6 +399,7 @@ class PresetConfig:
     scaling: str = SCALING_FIT
     shortcut: str = ""
     paper_size: str = PAPER_DEFAULT
+    pages_per_sheet: int = PAGES_PER_SHEET_1
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -387,6 +412,7 @@ class PresetConfig:
             "scaling": self.scaling,
             "shortcut": self.shortcut,
             "paper_size": normalize_paper_size(self.paper_size),
+            "pages_per_sheet": normalize_pages_per_sheet(self.pages_per_sheet),
         }
 
     @classmethod
@@ -417,6 +443,9 @@ class PresetConfig:
             scaling=scaling,
             shortcut=str(data.get("shortcut") or ""),
             paper_size=normalize_paper_size(data.get("paper_size", PAPER_DEFAULT)),
+            pages_per_sheet=normalize_pages_per_sheet(
+                data.get("pages_per_sheet", PAGES_PER_SHEET_1)
+            ),
         )
 
 
@@ -441,19 +470,29 @@ class PrintJob:
     split_color_cover: bool = False
     page_range: str = ""
     paper_size: str = PAPER_DEFAULT
+    pages_per_sheet: int = PAGES_PER_SHEET_1
+    n_up_rtl: bool = True
+    range_baked_in_pdf: bool = False
     cover_pdf_path: Optional[str] = None
     body_pdf_path: Optional[str] = None
     job_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
     @property
     def effective_page_count(self) -> int:
-        """Number of pages that will actually print per copy (respecting page_range)."""
+        """Number of output pages that will actually print per copy.
+
+        Respects ``page_range`` and halves via ``ceil(pages / 2)`` when
+        ``pages_per_sheet == 2`` so multi-printer load balancing is accurate.
+        """
         base = self.page_count if self.page_count > 0 else 1
-        return count_pages_in_range(self.page_range, base)
+        selected_pages = count_pages_in_range(self.page_range, base)
+        if normalize_pages_per_sheet(self.pages_per_sheet) == PAGES_PER_SHEET_2:
+            return (selected_pages + 1) // 2
+        return selected_pages
 
     @property
     def total_pages(self) -> int:
-        """Total printed page impressions (effective_pages * copies)."""
+        """Total printed output page impressions (effective_page_count * copies)."""
         return self.effective_page_count * max(1, int(self.copies))
 
     @property

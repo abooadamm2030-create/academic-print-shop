@@ -28,7 +28,12 @@ from PyQt5.QtWidgets import (
 )
 
 from core.batches import BatchManager, SavedBatch
-from core.models import COLOR_LABELS, DUPLEX_LABELS, PAPER_SIZE_LABELS
+from core.models import (
+    COLOR_LABELS,
+    DUPLEX_LABELS,
+    PAGES_PER_SHEET_LABELS,
+    PAPER_SIZE_LABELS,
+)
 
 
 class LoadBatchDialog(QDialog):
@@ -91,7 +96,7 @@ class LoadBatchDialog(QDialog):
         self.batch_info_label.setWordWrap(True)
         right_layout.addWidget(self.batch_info_label)
 
-        self.preview_table = QTableWidget(0, 8)
+        self.preview_table = QTableWidget(0, 9)
         self.preview_table.setLayoutDirection(Qt.RightToLeft)
         self.preview_table.setHorizontalHeaderLabels(
             [
@@ -99,6 +104,7 @@ class LoadBatchDialog(QDialog):
                 "النسخ",
                 "نطاق الصفحات",
                 "مقاس الورق",
+                "في الورقة",
                 "الوجهين",
                 "الألوان",
                 "فصل الغلاف",
@@ -112,7 +118,7 @@ class LoadBatchDialog(QDialog):
 
         header = self.preview_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col in range(1, 8):
+        for col in range(1, 9):
             header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
 
         right_layout.addWidget(self.preview_table, 1)
@@ -245,17 +251,23 @@ class LoadBatchDialog(QDialog):
             paper_cell.setTextAlignment(Qt.AlignCenter)
             self.preview_table.setItem(r, 3, paper_cell)
 
+            nup_cell = QTableWidgetItem(
+                PAGES_PER_SHEET_LABELS.get(item.pages_per_sheet, "1 صفحة")
+            )
+            nup_cell.setTextAlignment(Qt.AlignCenter)
+            self.preview_table.setItem(r, 4, nup_cell)
+
             duplex_cell = QTableWidgetItem(DUPLEX_LABELS.get(item.duplex, item.duplex))
             duplex_cell.setTextAlignment(Qt.AlignCenter)
-            self.preview_table.setItem(r, 4, duplex_cell)
+            self.preview_table.setItem(r, 5, duplex_cell)
 
             color_cell = QTableWidgetItem(COLOR_LABELS.get(item.color, item.color))
             color_cell.setTextAlignment(Qt.AlignCenter)
-            self.preview_table.setItem(r, 5, color_cell)
+            self.preview_table.setItem(r, 6, color_cell)
 
             split_cell = QTableWidgetItem("نعم" if item.split_color_cover else "لا")
             split_cell.setTextAlignment(Qt.AlignCenter)
-            self.preview_table.setItem(r, 6, split_cell)
+            self.preview_table.setItem(r, 7, split_cell)
 
             status_cell = QTableWidgetItem("موجود" if exists else "✖ مفقود / تم نقله")
             status_cell.setTextAlignment(Qt.AlignCenter)
@@ -265,7 +277,7 @@ class LoadBatchDialog(QDialog):
             else:
                 status_cell.setBackground(QBrush(QColor("#FEE2E2")))
                 status_cell.setForeground(QBrush(QColor("#991B1B")))
-            self.preview_table.setItem(r, 7, status_cell)
+            self.preview_table.setItem(r, 8, status_cell)
 
     def _on_delete_clicked(self) -> None:
         if self._selected_batch is None:
